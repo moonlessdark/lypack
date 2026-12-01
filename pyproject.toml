@@ -1,0 +1,22 @@
+[project]
+name = "lypack"
+version = "0.1.0"
+description = "蓝羽 · 九阴资源包工具（Python + Tkinter 重构版）"
+readme = "README.md"
+authors = [
+    { name = "JiangY", email = "sd843206695@sina.com" }
+]
+requires-python = ">=3.14"
+# 这三项是“增强依赖”：ly 内部都是 try-import，缺了会回退成 clam 主题 / 无图片预览 /
+# 不支持拖拽。声明在这里是为了让 `uv sync` 不会把已装好的它们当成多余包删掉。
+dependencies = [
+    "Pillow>=10.0",
+    "ttkbootstrap>=2.2",
+    "tkinterdnd2>=0.3",
+]
+
+# 本项目是脚本型桌面应用：入口是根目录 main.py，发布用 PyInstaller（见 build.bat），
+# 不按可安装库构建。uv 默认会把项目当包构建，并要求 src/lypack/__init__.py 的 src 布局，
+# 而实际源码是扁平的 ly/ 包，所以必须显式关闭打包，否则 `uv run` 直接构建失败。
+[tool.uv]
+package = false

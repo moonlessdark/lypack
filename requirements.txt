@@ -1,0 +1,9 @@
+# 核心解包 / 打包 / 换装仅依赖 Python 标准库（tkinter + zlib）。
+# 打包（仅开发者需要）：pyinstaller>=6.0
+# 以下为可选增强：
+#   ttkbootstrap 扁平化 ttk 主题（推荐；未安装时自动回退 clam + 同一套配色）
+#   Pillow       更好的图片预览（JPG / BMP / GIF / PNG / DDS）
+#   tkinterdnd2  支持把 .package 拖进窗口打开
+ttkbootstrap>=2.2
+Pillow>=10.0
+tkinterdnd2>=0.3

@@ -1,0 +1,257 @@
+"""换装记录。
+
+记录“哪件装备的外观已经被替换成了什么”，按 res 目录分开保存。
+数据放在应用配置（config.json）的 ``swap_history`` 字段里，结构为：
+
+    {
+      "<规范化后的 res 目录>": [
+        {"source_key": "...", "source_label": "青衫", "target_label": "飞雪",
+         "batch": "批次号", "batch_size": 3, ...}
+      ]
+    }
+
+同一个“当前装备”被连续替换多次时会保留操作记录，
+但界面上只显示最后一次的结果；回退备份后再自动恢复上一次的结果。
+一次批量修改的多条记录共用同一个 ``backup`` 与 ``batch``，
+回退该备份时整批记录会一起丢弃。
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from .catalog import WEAPON_TYPES
+from .swapper import ArtItem
+
+
+def normalize_dir(path: str | Path) -> str:
+    """把 res 目录规范化为可用于配置键的字符串（Windows 下忽略大小写）。"""
+    try:
+        resolved = Path(path).resolve()
+    except OSError:
+        resolved = Path(path)
+    return os.path.normcase(str(resolved))
+
+
+def _category_of(equip_type: str) -> str:
+    text = (equip_type or "").lower()
+    if "武器" in text or "兵器" in text or "weapon" in text:
+        return "武器"
+    if any(k in text for k in WEAPON_TYPES):
+        return "武器"
+    if "坐骑" in text or "战马" in text or "mount" in text:
+        return "坐骑"
+    if any(k in text for k in ("时装", "服饰", "衣服", "服装",
+                               "cloth", "fashion", "dress", "身份装")):
+        return "时装"
+    return ""
+
+
+@dataclass
+class SwapRecord:
+    """一条换装记录：source 的外观已被替换为 target。"""
+
+    source_key: str
+    source_label: str
+    source_type: str = ""
+    target_key: str = ""
+    target_label: str = ""
+    target_type: str = ""
+    replaced: int = 0
+    backup: str = ""
+    time: str = ""
+    replacements: list[tuple[str, str]] = field(default_factory=list)
+    batch: str = ""
+    batch_size: int = 1
+
+    @property
+    def category(self) -> str:
+        return _category_of(self.source_type)
+
+    @property
+    def batch_label(self) -> str:
+        return f"批量 {self.batch_size} 件" if self.batch_size > 1 else "单件"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source_key": self.source_key,
+            "source_label": self.source_label,
+            "source_type": self.source_type,
+            "target_key": self.target_key,
+            "target_label": self.target_label,
+            "target_type": self.target_type,
+            "replaced": self.replaced,
+            "backup": self.backup,
+            "time": self.time,
+            "replacements": [list(pair) for pair in self.replacements],
+            "batch": self.batch,
+            "batch_size": self.batch_size,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "SwapRecord":
+        replacements = []
+        for pair in raw.get("replacements") or []:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                replacements.append((str(pair[0]), str(pair[1])))
+        return cls(
+            source_key=str(raw.get("source_key", "")),
+            source_label=str(raw.get("source_label", "")),
+            source_type=str(raw.get("source_type", "")),
+            target_key=str(raw.get("target_key", "")),
+            target_label=str(raw.get("target_label", "")),
+            target_type=str(raw.get("target_type", "")),
+            replaced=int(raw.get("replaced", 0) or 0),
+            backup=str(raw.get("backup", "")),
+            time=str(raw.get("time", "")),
+            replacements=replacements,
+            batch=str(raw.get("batch", "")),
+            batch_size=max(1, int(raw.get("batch_size", 1) or 1)),
+        )
+
+
+class SwapHistory:
+    """换装记录的读写入口（自动持久化到 config.json）。"""
+
+    KEY = "swap_history"
+
+    def __init__(self, config) -> None:
+        self.config = config
+        raw = config.get(self.KEY, {})
+        # 拷贝一份，避免直接持有 Config.DEFAULTS 里的默认字典
+        self._data: dict[str, list[dict[str, Any]]] = {}
+        if isinstance(raw, dict):
+            for key, value in raw.items():
+                if isinstance(value, list):
+                    self._data[key] = [v for v in value if isinstance(v, dict)]
+
+    # ------------------------------------------------------------- 查询
+    def records(self, res_dir: str | Path) -> list[SwapRecord]:
+        """返回该 res 目录下的全部操作记录（按添加顺序，最早在前）。"""
+        raw = self._data.get(normalize_dir(res_dir), [])
+        return [SwapRecord.from_dict(item) for item in raw]
+
+    def current_records(self, res_dir: str | Path) -> list[SwapRecord]:
+        """每个“当前装备”只保留最后一次替换结果。
+
+        同一个装备被连续替换多次时，较早的记录仍保留在 ``records()`` 里，
+        这样“改回原来”后可以自动恢复成上一次的替换结果。
+        """
+        latest: dict[str, SwapRecord] = {}
+        for rec in self.records(res_dir):
+            # pop 后再插入，让顺序反映“最后一次操作”的先后
+            latest.pop(rec.source_key, None)
+            latest[rec.source_key] = rec
+        return list(latest.values())
+
+    def mapping(self, res_dir: str | Path) -> dict[str, SwapRecord]:
+        """以 source_key 为键的“当前状态”映射，方便在装备列表中做标记。"""
+        return {rec.source_key: rec for rec in self.current_records(res_dir)}
+
+    def has_any(self, res_dir: str | Path) -> bool:
+        return bool(self._data.get(normalize_dir(res_dir)))
+
+    # ------------------------------------------------------------- 修改
+    def add(
+        self,
+        res_dir: str | Path,
+        source: ArtItem,
+        target: ArtItem,
+        replaced: int,
+        backup: str = "",
+        replacements: list[tuple[str, str]] | None = None,
+    ) -> SwapRecord:
+        """追加一条操作记录：source 被替换成 target。"""
+        return self.add_batch(
+            res_dir,
+            [(source, target, replaced, replacements)],
+            backup=backup,
+        )[0]
+
+    def add_batch(
+        self,
+        res_dir: str | Path,
+        entries: list[tuple[ArtItem, ArtItem, int,
+                            list[tuple[str, str]] | None]],
+        *,
+        backup: str = "",
+        batch: str = "",
+    ) -> list[SwapRecord]:
+        """追加一整批换装记录，共用同一份备份与批次号。
+
+        ``entries`` 为 ``(source, target, replaced, replacements)`` 列表；
+        一次保存写盘，界面上可以按批次归组，回退该备份时会整批丢弃。
+        """
+        if not entries:
+            return []
+        now = datetime.now()
+        batch_id = batch or now.strftime("%Y%m%d_%H%M%S_%f")
+        time_text = now.strftime("%Y-%m-%d %H:%M:%S")
+        records: list[SwapRecord] = []
+        for source, target, replaced, replacements in entries:
+            records.append(SwapRecord(
+                source_key=source.key,
+                source_label=source.label,
+                source_type=source.equip_type,
+                target_key=target.key,
+                target_label=target.label,
+                target_type=target.equip_type,
+                replaced=replaced,
+                backup=backup,
+                time=time_text,
+                replacements=list(replacements or []),
+                batch=batch_id,
+                batch_size=len(entries),
+            ))
+        key = normalize_dir(res_dir)
+        items = list(self._data.get(key, []))
+        items.extend(record.to_dict() for record in records)
+        self._data[key] = items
+        self.save()
+        return records
+
+    def remove(self, res_dir: str | Path, source_key: str) -> bool:
+        """删除指定“当前装备”的全部记录，返回是否删除了内容。"""
+        key = normalize_dir(res_dir)
+        items = self._data.get(key, [])
+        remain = [v for v in items if v.get("source_key") != source_key]
+        if len(remain) == len(items):
+            return False
+        if remain:
+            self._data[key] = remain
+        else:
+            self._data.pop(key, None)
+        self.save()
+        return True
+
+    def remove_by_backup(self, res_dir: str | Path, backup_name: str) -> bool:
+        """按备份文件名回退记录（用于“改回原来”后同步状态）。
+
+        备份代表“执行该次替换之前”的状态，因此要丢弃该次及其之后的记录，
+        保留更早的操作。返回是否找到了对应记录。
+        """
+        key = normalize_dir(res_dir)
+        items = self._data.get(key, [])
+        for index, raw in enumerate(items):
+            backups = str(raw.get("backup", "")).split(";")
+            if backup_name in backups:
+                remain = items[:index]
+                if remain:
+                    self._data[key] = remain
+                else:
+                    self._data.pop(key, None)
+                self.save()
+                return True
+        return False
+
+    def clear(self, res_dir: str | Path) -> None:
+        self._data.pop(normalize_dir(res_dir), None)
+        self.save()
+
+    def save(self) -> None:
+        self.config.set(self.KEY, self._data)
+        self.config.save()
