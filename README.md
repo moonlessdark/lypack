@@ -70,7 +70,9 @@
   - 饰品：风物志饰品（`card.ini` 的 `MainType=5`，`SubType=1..5` 对应
     手部、腰部、背部、披风、面具）；模型位于 `obj_other.package` 的
     `obj\part\part_waist_*`，`...\composite` 入口按同目录 `composite.ini`
-    的 `Model=` 解析
+    的 `Model=` 解析；背部 / 手部只写逻辑键（如 `back_37`、`arm_6c`）时，
+    再按 `ini\card\<键>.ini` 的 `Model=` 解析。面具没有模型，外观由
+    `FaceBuffEffectID` 面部特效实现，界面标注“面部特效”而不是“模型缺失”
 - 额外战斗特效：例如冰晶莲华（card 649）的 `light_move_1395` 莲花特效，
   同时来自 `composite.ini -> EffectModel` 和 `actioneffect.xml` 的
   `<EffectItem Name="card649">`。点击“确认修改 / 应用 N 项修改”时会弹窗，

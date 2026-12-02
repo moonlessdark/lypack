@@ -369,6 +369,9 @@ def weapon_effect_models(res_dir: str | Path) -> dict[str, str]:
 
 
 _COMPOSITE_MODEL_RE = re.compile(r"^\s*Model\s*=\s*(.+?)\s*$", re.I | re.M)
+# 风物志背部 / 手部饰品在 card.ini 里只写逻辑键（back_37 / arm_6c），
+# 真实模型写在 res\ini\card\<逻辑键>.ini 的 Model= 里。
+_CARD_MODEL_PREFIX = "res\\ini\\card\\"
 
 
 def _resolve_composite_model(res_dir: Path, raw: str, kind: str,
@@ -382,6 +385,27 @@ def _resolve_composite_model(res_dir: Path, raw: str, kind: str,
         return ""
     rel = "res\\" + raw.replace("/", "\\") + ".ini"
     data = read_asset(Path(res_dir), rel)
+    if not data:
+        return ""
+    match = _COMPOSITE_MODEL_RE.search(decode_text(data))
+    if not match:
+        return ""
+    model = match.group(1).strip().strip('"')
+    return (resolve_model_path(res_dir, model, kind, _depth=depth + 1)
+            if model else "")
+
+
+def _resolve_card_model(res_dir: Path, stem: str, kind: str,
+                        depth: int) -> str:
+    """风物志背部 / 手部饰品：把 ``back_37`` 这类逻辑键解析成真实模型。
+
+    card.ini 的 ``MaleModelData=back,back_37`` 不是文件名，真实模型在
+    ``res\\ini\\card\\back_37.ini`` 的 ``Model=``。只按 stem 查 .xmod 会
+    漏掉这批资源，界面就会误报“模型缺失”。
+    """
+    if depth >= 2 or not stem:
+        return ""
+    data = read_asset(Path(res_dir), _CARD_MODEL_PREFIX + stem + ".ini")
     if not data:
         return ""
     match = _COMPOSITE_MODEL_RE.search(decode_text(data))
@@ -476,6 +500,12 @@ def resolve_model_path(res_dir: Path, value: str, kind: str = "",
                 return composite
 
     stem = stem_of(raw)
+    # 风物志饰品逻辑键：card.ini 只写 back_37 / arm_6c，真实模型在同名
+    # res\ini\card\*.ini。逻辑键没有目录分隔符，按 stem 查文件命中前先解析。
+    if "\\" not in raw and _depth < 2:
+        card_model = _resolve_card_model(Path(res_dir), stem, kind, _depth)
+        if card_model:
+            return card_model
     is_weapon = "weapon" in (kind or "").lower()
     # 武器外观键优先查 playerweapon 映射：同一个名字可能既是逻辑键、又有
     # 同名 .xmod 文件，但游戏实际加载的是映射里的 Model（如 card 191 的

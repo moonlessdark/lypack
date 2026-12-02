@@ -251,7 +251,7 @@ class EquipPicker(tk.Frame):
                 type_label = f"身份装·{it.identity_group or '其他'}"
             tag = f"  [{type_label}]" if type_label else ""
             if not it.has_model:
-                tag += "  [模型缺失]"
+                tag += "  [面部特效]" if it.face_effect_id else "  [模型缺失]"
             replaced = self.badges.get(it.key)
             effect = "✦ " if it.effect_label else ""
             labels.append(
@@ -300,8 +300,13 @@ class EquipPicker(tk.Frame):
             self._set_detail_value("状态", f"已替换 → {record.target_label}", 26)
             self.detail["状态"].configure(fg=self.theme.colors["accent"])
         elif not it.has_model:
-            self._set_detail_value("状态", "模型缺失（无法替换）", 26)
-            self.detail["状态"].configure(fg=self.theme.colors["danger"])
+            # 风物志面具没有模型，靠 FaceBuffEffectID 挂在头部；它不是资源缺失。
+            if it.face_effect_id:
+                self._set_detail_value("状态", "面部特效（不支持模型替换）", 26)
+                self.detail["状态"].configure(fg=self.theme.colors["muted"])
+            else:
+                self._set_detail_value("状态", "模型缺失（无法替换）", 26)
+                self.detail["状态"].configure(fg=self.theme.colors["danger"])
         else:
             self._set_detail_value("状态", "未替换（原始外观）", 26)
             self.detail["状态"].configure(fg=self.theme.colors["muted"])

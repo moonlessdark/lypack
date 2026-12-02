@@ -1195,20 +1195,30 @@ def test_accessories() -> None:
         res = Path(td) / "res"
         res.mkdir()
         waist_model = r"res\obj\part\part_waist_1_60\part_waist_1_60.xmod"
+        back_model = r"res\obj\part\part_back_1_45\part_back_1_45a.xmod"
         write_package(res / "obj_other.package", [
             WriteEntry(waist_model, b"XVAM-WAIST"),
+            WriteEntry(back_model, b"XVAM-BACK"),
             WriteEntry(
                 r"res\obj\part\part_waist_1_60\composite.ini",
                 b"[COMPOSITE]\r\n"
                 b"Model=obj\\part\\part_waist_1_60\\part_waist_1_60.xmod\r\n"),
         ])
+        # 背部 / 手部饰品的 card.ini 只写逻辑键，真实模型在 ini\card 下。
+        write_package(res / "ini.package", [
+            WriteEntry(
+                r"res\ini\card\back_37.ini",
+                b"Model=obj\\part\\part_back_1_45\\part_back_1_45a.xmod\r\n"),
+        ])
         write_package(res / "gui_special.package", [
             WriteEntry(r"res\gui\special\card\900.png", b"CARD-900"),
+            WriteEntry(r"res\gui\special\card\903.png", b"CARD-903"),
         ])
         clear_asset_index(res)
         assert resolve_model_path(
             res, r"obj\part\part_waist_1_60\composite", "Waist",
         ) == waist_model
+        assert resolve_model_path(res, "back_37", "back") == back_model
 
         card = {
             "900": {
@@ -1225,10 +1235,26 @@ def test_accessories() -> None:
                 "MaleModelData": r"Waist,obj\part\part_waist_1_60\composite",
                 "FemaleModelData": r"Waist,obj\part\part_waist_1_60\composite",
             },
+            "902": {
+                "MainType": "5",
+                "SubType": "3",
+                "Name": "测试背饰",
+                "MaleModelData": "back,back_37",
+                "FemaleModelData": "back,back_37",
+            },
+            "903": {
+                "MainType": "5",
+                "SubType": "5",
+                "Name": "测试面具",
+                "MaleFaceBuffEffectID": "buf_fwz_b_face49",
+                "FemaleFaceBuffEffectID": "buf_fwz_g_face49",
+            },
         }
         items, _unresolved = catalog_mod._build_card_items(res, card, {}, {})
         waist = next(item for item in items if item.key == "card:900")
         hand = next(item for item in items if item.key == "card:901")
+        back = next(item for item in items if item.key == "card:902")
+        mask = next(item for item in items if item.key == "card:903")
         assert waist.category == "饰品"
         assert waist.subcategory == "风物志"
         assert waist.detail_type == "腰部"
@@ -1238,10 +1264,20 @@ def test_accessories() -> None:
         assert waist.model == waist_model
         assert hand.category == "饰品"
         assert hand.detail_type == "手部"
+        # 逻辑键必须解析成真实模型，不能留下“模型缺失”。
+        assert back.has_model
+        assert not back.missing_models
+        assert back.detail_type == "背部"
+        assert back.model == back_model
+        # 面具没有模型字段，靠 FaceBuffEffectID 实现，不能算“模型缺失”。
+        assert not mask.has_model
+        assert mask.missing_models == []
+        assert mask.face_effect_id == "buf_fwz_b_face49"
 
         cat = swapper.Catalog(res_dir=res, items=items, data_dir=res)
         got = cat.filter("", category="饰品", subcategory="风物志")
-        assert sorted(item.key for item in got) == ["card:900", "card:901"]
+        assert sorted(item.key for item in got) == [
+            "card:900", "card:901", "card:902", "card:903"]
         got = cat.filter("", category="饰品", detail_type="腰部")
         assert [item.key for item in got] == ["card:900"]
         assert swapper.validate_pair(waist, waist) == ""

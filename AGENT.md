@@ -1,6 +1,6 @@
 # AGENT.md — 九阴资源包工具（Python 重构版）
 
-> 给后续接手的 AI / 开发者的工作说明。最后更新：2026-12-02。
+> 给后续接手的 AI / 开发者的工作说明。最后更新：2026-12-03。
 > 代码主体在 `lypack/`，本文件位于工作区根目录。
 
 ---
@@ -181,6 +181,12 @@ python -m PyInstaller --noconfirm --clean LYPackTool.spec
       模型是 `obj\part\part_waist_*`（主要在 `obj_other.package`），入口写成
       `...\composite` 时按同目录 `composite.ini` 的 `Model=` 解析。
       饰品卡图缺失时回退 `gui\language\chineses\card\<段号>.png`。
+- [x] 饰品逻辑模型键（2026-12-03）：背部 / 手部的 `card.ini` 只写
+      `back,back_37` / `Arm,arm_6c` 这类逻辑键，真实模型在
+      `res\ini\card\<键>.ini` 的 `Model=`。`resolve_model_path()` 已先按该
+      映射解析，当前客户端背部 80 条、手部 19 条不再误报“模型缺失”。
+      面具没有模型字段，靠 `FaceBuffEffectID`（`buf_fwz_{b,g}_face*`）实现，
+      界面标注“面部特效（不支持模型替换）”，不再算作资源缺失。
 - [x] 饰品额外战斗特效（2026-12-02）：冰晶莲华（card 649）除模型自带
       `EffectModel=light_move_1395` 外，`actioneffect.xml` 还有
       `<EffectItem Name="card649">`（`lianhua_ys01.dds` 莲花粒子）。

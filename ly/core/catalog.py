@@ -574,6 +574,16 @@ class ArtItem:
                     or any(p.male or p.female for p in self.parts))
 
     @property
+    def face_effect_id(self) -> str:
+        """面具的 ``FaceBuffEffectID``；非空说明外观由面部特效实现。
+
+        风物志面具在 card.ini 里没有模型字段，只写 buf_fwz_{b,g}_face*；
+        这类条目不能按模型换装，界面应显示“面部特效”而不是“模型缺失”。
+        """
+        return _find_key(self.extra, (
+            "MaleFaceBuffEffectID", "FemaleFaceBuffEffectID")).strip()
+
+    @property
     def label(self) -> str:
         return self.name or self.qname or self.key
 
