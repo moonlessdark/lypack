@@ -18,11 +18,19 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from .cache import (
+    CATALOG_CACHE_SCHEMA,
+    cache_key,
+    read_object,
+    write_object,
+)
+from .effectplan import ACTION_EFFECT_PATH, parse_card_effect_models
 from .pck import PckEntry, PckPackage
 from .respaths import (
     decode_text,
@@ -42,6 +50,10 @@ DATA_FILES = {
     "card": r"res\share\rule\card.ini",
     "attire_origin": r"res\ini\ui\attire\attire_origin.ini",
     "fashion_suit": r"res\ini\form\fashion_suit.ini",
+    # 身份装分组名（少林/武当/移花宫/西山古墓…）。真实客户端把中文名放在
+    # interface.idres / phrase.idres，attire_origin.ini 只提供分组 key。
+    "interface": r"res\text\chineses\interface.idres",
+    "phrase": r"res\text\chineses\phrase.idres",
 }
 
 # 真实客户端的首选来源包；演示数据只有一个 ini.package，找不到时会自动回退。
@@ -52,11 +64,14 @@ DATA_PACKAGE_HINTS = {
     "card": "share.package",
     "attire_origin": "ini.package",
     "fashion_suit": "ini.package",
+    "interface": "text.package",
+    "phrase": "text.package",
 }
 
 SOURCE_PACKAGES = ["share.package", "text.package", "ini.package", "icon.package"]
 # 可选数据文件：缺失时功能降级，但不应阻止加载真实客户端。
-OPTIONAL_DATA_FILES = {"attire_origin", "fashion_suit"}
+OPTIONAL_DATA_FILES = {
+    "attire_origin", "fashion_suit", "interface", "phrase"}
 OBJ_PACKAGE = "obj_char.package"
 
 # 兼容旧接口 / 旧演示数据；真实数据的模型路径解析由 respaths 负责。
@@ -77,12 +92,24 @@ _CARD_TYPE_LABELS = {
 CATEGORY_CLOTHING = "服装"
 CATEGORY_WEAPON = "武器"
 CATEGORY_MOUNT = "坐骑"
+CATEGORY_WAIST = "腰饰"
 CATEGORY_OTHER = "其他"
 
 SUB_IDENTITY = "身份装"
 SUB_CARD_CLOTHING = "风物志·服装"
 SUB_CARD_WEAPON = "风物志·武器"
+SUB_CARD_WAIST = "风物志"
 SUB_MOUNT = "战马"
+
+# card.ini 的 MainType=5 是“挂件”，实际部位由 SubType 区分。
+# 当前只把 SubType=2（腰部）单独开放为“腰饰”，其余部位暂不纳入换装。
+_CARD_SUBTYPE_LABELS = {
+    "1": "手饰",
+    "2": "腰饰",
+    "3": "背饰",
+    "4": "披风",
+    "5": "面具",
+}
 
 # 身份装分类：与新版“人物属性 -> 服装 -> 身份装”的左侧分类保持一致。
 IDENTITY_GROUPS = ("宗派", "势力", "隐世", "世家", "帮会", "生活", "玩法")
@@ -161,7 +188,7 @@ IDENTITY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "s_kunlun", "b_origin_kunl",
     )),
     ("势力", (
-        # 门派之外的势力：移花宫、桃花岛、徐家庄、万兽山庄、金针沈家、
+        # 门派之外的势力：移花宫、第一轩（旧桃花岛）、徐家庄、百兽庄、金针沈家、
         # 无根门、天轮寺、青衣阁。
         "yihuagong", "yihua", "taohua", "xujia", "wssz",
         "wanshou", "jinzhen", "jzsj", "wugenmen", "wugen",
@@ -190,6 +217,167 @@ IDENTITY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "cloth_nanhai", "newworld_",
     )),
 )
+
+
+# 星垂城宗派校服：八大宗派各 3 套，QName 形如 ``newsl01`` / ``newwd01``。
+# 2021 十周年资料片“驰援星垂”投放，2024-12 重新上架到各宗派“宗派高阶兑换”。
+# 游戏资源里 equipment.ini 统一叫“8月版本X门派装”，界面按三档身份展示。
+STAR_CITY_RE = re.compile(r"^(new[a-z]{2})(0[1-3])$")
+STAR_CITY_TIERS = {
+    "01": "低级弟子",
+    "02": "中级弟子",
+    "03": "高级弟子",
+}
+
+# attire_origin.ini 的段名 -> 新版服装界面的二级分组名。
+# 真实客户端优先从 text.package 的 interface.idres / phrase.idres 读取；
+# 这里保留一份同值兜底，保证旧客户端 / 演示数据仍能正常分组。
+IDENTITY_SUBGROUP_LABELS = {
+    "school_shaolin": "少林",
+    "school_wudang": "武当",
+    "school_emei": "峨眉",
+    "school_junzi": "君子堂",
+    "school_junzitang": "君子堂",
+    "school_jinyi": "锦衣卫",
+    "school_jinyiwei": "锦衣卫",
+    "school_jile": "极乐谷",
+    "school_jilegu": "极乐谷",
+    "school_gaibang": "丐帮",
+    "school_tangmen": "唐门",
+    "school_mingjiao": "明教",
+    "school_tianshan": "天山派",
+    "school_kunlun": "昆仑派",
+    "school_xingtianbao": "刑天城",
+    "school_wuxu": "巫墟",
+    "school_wumenpai": "无门派",
+    "force_yihua": "移花宫",
+    "force_taohua": "第一轩",
+    "force_xujia": "徐家庄",
+    "force_wugen": "无根门",
+    "force_wanshou": "百兽庄",
+    "force_jinzhen": "金针沈家",
+    "force_tianlun": "天轮寺",
+    "force_qingyi": "青衣阁",
+    "newschool_gumu": "西山古墓",
+    "newschool_xuedao": "血刀堂",
+    "newschool_nianluo": "念萝坝",
+    "newschool_changfeng": "长风镖局",
+    "newschool_huashan": "华山派",
+    "newschool_shenshui": "神水宫",
+    "newschool_wuxian": "五仙教",
+    "newschool_damo": "达摩派",
+    "newschool_shenji": "神机营",
+    "newschool_xingmiao": "星渺阁",
+    "newschool_tianya": "天涯海阁",
+    "newschool_wanghui": "望辉洲",
+    "newschool_shenjihui": "长乐坊",
+    "guild": "帮会装",
+    "life": "生活装",
+    "shijia_murong": "慕容世家",
+    "shijia_yanmen": "燕门世家",
+    "shijia_dongfang": "东方世家",
+    "shijia_nangong": "南宫世家",
+}
+
+# fashion_suit.ini 与 attire_origin.ini 对同一门派使用了不同段名。
+IDENTITY_SECTION_ALIASES = {
+    "school_junzitang": "school_junzi",
+    "school_jinyiwei": "school_jinyi",
+    "school_jilegu": "school_jile",
+}
+
+
+@dataclass(frozen=True)
+class IdentityRule:
+    """一个身份装分组：大类、二级分组（门派/势力/世家名）与排序位置。"""
+
+    group: str
+    subgroup: str = ""
+    order: int = 0
+
+
+def _identity_subgroup_label(section: str,
+                             labels: dict[str, str] | None = None) -> str:
+    key = (section or "").strip().lower()
+    labels = labels or {}
+    return labels.get(key) or IDENTITY_SUBGROUP_LABELS.get(key, "")
+
+
+def _identity_rule_for_section(
+    section: str,
+    meta: dict[str, dict[str, str]] | None,
+    labels: dict[str, str] | None,
+    order: int,
+) -> IdentityRule | None:
+    group = _identity_group_from_section(section)
+    if not group:
+        k = ((meta or {}).get(section, {}) or {}).get("k", "")
+        group = _IDENTITY_GROUP_BY_K.get((k or "").strip(), "")
+    if not group:
+        return None
+    return IdentityRule(group, _identity_subgroup_label(section, labels), order)
+
+
+def build_identity_rules(
+    sections: dict[str, list[str]],
+    meta: dict[str, dict[str, str]] | None = None,
+    labels: dict[str, str] | None = None,
+) -> dict[str, IdentityRule]:
+    """把 ``attire_origin.ini`` 变成“标识 -> 分组规则”。
+
+    标识同时收录段名和每个 ``r=`` 值；``order`` 采用 ini 中出现顺序，
+    这样界面按分组排序时与客户端左侧分类顺序一致。
+    """
+    rules: dict[str, IdentityRule] = {}
+    meta = meta or {}
+    for order, (section, names) in enumerate(sections.items()):
+        rule = _identity_rule_for_section(section, meta, labels, order)
+        if rule is None:
+            continue
+        rules[section.strip().lower()] = rule
+        for name in names:
+            for part in str(name).split(","):
+                key = part.strip().lower()
+                if key:
+                    rules[key] = rule
+    return rules
+
+
+def add_star_city_rules(
+    rules: dict[str, IdentityRule],
+    fashion_sections: dict[str, list[str]],
+    labels: dict[str, str] | None = None,
+) -> list[str]:
+    """把 ``fashion_suit.ini`` 里宗派段的 ``newXX01..03`` 补进白名单。
+
+    星垂城三套校服没有写进 ``attire_origin.ini``，但 ``fashion_suit.ini``
+    的 ``[school_*]`` 段和游戏内“星垂城商店”都有它们。只收 01/02/03 三档，
+    不收 ``newXX10``（旧活动/特殊变体）和 ``s_*`` 小体型旧装。
+    返回新增的 QName 列表，便于日志/测试。
+    """
+    added: list[str] = []
+    next_order = max((r.order for r in rules.values()), default=-1) + 1
+    for section, names in fashion_sections.items():
+        section_key = section.strip().lower()
+        if _identity_group_from_section(section) != "宗派":
+            continue
+        base = rules.get(section_key)
+        if base is None:
+            alias = IDENTITY_SECTION_ALIASES.get(section_key, "")
+            base = rules.get(alias) if alias else None
+        if base is None:
+            base = _identity_rule_for_section(
+                section, None, labels, next_order)
+            if base is None:
+                continue
+            next_order += 1
+        for name in names:
+            for part in str(name).split(","):
+                key = part.strip().lower()
+                if STAR_CITY_RE.match(key) and key not in rules:
+                    rules[key] = base
+                    added.append(key)
+    return added
 
 
 def classify_identity(*names: str) -> str:
@@ -230,6 +418,8 @@ def classify_card(main_type: str, item_type: str,
         return CATEGORY_CLOTHING, SUB_CARD_CLOTHING, ""
     if main == "3":
         return CATEGORY_MOUNT, SUB_MOUNT, ""
+    if main == "5" and (subtype or "").strip() == "2":
+        return CATEGORY_WAIST, SUB_CARD_WAIST, ""
     return CATEGORY_OTHER, "", ""
 
 
@@ -264,7 +454,14 @@ class ArtItem:
     category: str = ""
     subcategory: str = ""
     identity_group: str = ""
+    identity_subgroup: str = ""
+    identity_order: int = 0
+    identity_tier: int = 0
     weapon_type: str = ""
+    # 卡牌附带的额外特效：模型自带的 EffectModel 与 actioneffect.xml 的
+    # card<段号> 动作特效（例如冰晶莲华的 light_move_1395 莲花）。
+    model_effect: str = ""
+    action_effects: list[str] = field(default_factory=list)
     # equipment.ini 的原始 [段名]；attire_origin.ini 白名单有时用段名而不是 QName。
     source_section: str = ""
     _search: str = field(default="", init=False, repr=False, compare=False)
@@ -294,18 +491,35 @@ class ArtItem:
         self._search = "\0".join(
             (self.name, self.key, self.model, self.icon,
              self.category, self.subcategory,
-             self.identity_group, self.weapon_type)).lower()
+             self.identity_group, self.identity_subgroup,
+             self.weapon_type, self.effect_label)).lower()
 
     def matches(self, text: str) -> bool:
         return text in self._search
 
     @property
+    def effect_label(self) -> str:
+        """模型自带特效 + 动作特效，去重后用顿号连接。"""
+        names: list[str] = []
+        if self.model_effect:
+            names.append(self.model_effect)
+        for name in self.action_effects:
+            if name and name not in names:
+                names.append(name)
+        return "、".join(names)
+
+    @property
     def type_label(self) -> str:
         """列表 / 详情里显示的分类文本。"""
         if self.subcategory == SUB_IDENTITY:
-            return f"身份装·{self.identity_group or '其他'}"
+            label = f"身份装·{self.identity_group or '其他'}"
+            if self.identity_subgroup:
+                label += f"·{self.identity_subgroup}"
+            return label
         if self.category == CATEGORY_WEAPON and self.weapon_type:
             return f"风物志·{self.weapon_type}"
+        if self.category == CATEGORY_WAIST:
+            return f"风物志·{CATEGORY_WAIST}"
         return self.subcategory or self.equip_type or self.category
 
     def models_for(self, gender: str) -> list[str]:
@@ -351,6 +565,7 @@ class Catalog:
                identity_group: str | None = None,
                weapon_type: str | None = None) -> list[ArtItem]:
         text = text.strip().lower()
+        sort_identity = bool(subcategory == SUB_IDENTITY or identity_group)
         out = []
         for it in self.items:
             if category and it.category != category:
@@ -368,16 +583,34 @@ class Catalog:
             if text and not it.matches(text):
                 continue
             out.append(it)
-            if len(out) >= limit:
+            # 非身份装保持原来的“够数即停”，避免“全部”列表为了排序扫 2.9 万条。
+            if not sort_identity and len(out) >= limit:
                 break
-        return out
+        # 身份装按“大类 -> 门派/势力/世家 -> 名称”排序，避免少林/武当/峨眉
+        # 的衣服按服装名混在一起；其他类型仍按名称排序。
+        if sort_identity:
+            group_order = {name: index
+                           for index, name in enumerate(IDENTITY_GROUPS)}
+            out.sort(key=lambda it: (
+                group_order.get(it.identity_group, len(IDENTITY_GROUPS)),
+                it.identity_order,
+                it.identity_tier,
+                it.name.lower(),
+                it.key,
+            ))
+        else:
+            out.sort(key=lambda it: (it.name.lower(), it.key))
+        return out[:limit]
 
     def find(self, label: str) -> ArtItem | None:
         for it in self.items:
             if it.label == label:
                 return it
+        return self.find_by_key(label)
+
+    def find_by_key(self, key: str) -> ArtItem | None:
         for it in self.items:
-            if it.key == label:
+            if it.key == key:
                 return it
         return None
 
@@ -486,27 +719,15 @@ def build_identity_whitelist(
 
     标识同时收录段名和每个 ``r=`` 值：真实数据里有的段名是
     ``cloth_origin_2701``，而 QName 是 ``b_origin_mrsj_1_1``，两者都要能命中。
+
+    这是保持旧接口的浅层字典；需要二级分组时用 :func:`build_identity_rules`。
     """
-    lookup: dict[str, str] = {}
-    meta = meta or {}
-    for section, names in sections.items():
-        group = _identity_group_from_section(section)
-        if not group:
-            k = (meta.get(section, {}) or {}).get("k", "")
-            group = _IDENTITY_GROUP_BY_K.get((k or "").strip(), "")
-        if not group:
-            continue
-        lookup[section.strip().lower()] = group
-        for name in names:
-            for part in str(name).split(","):
-                key = part.strip().lower()
-                if key:
-                    lookup[key] = group
-    return lookup
+    return {key: rule.group
+            for key, rule in build_identity_rules(sections, meta).items()}
 
 
 def filter_identity_items(
-    items: list["ArtItem"], lookup: dict[str, str]
+    items: list["ArtItem"], lookup: dict[str, str | IdentityRule]
 ) -> tuple[list["ArtItem"], int]:
     """只保留白名单里的身份装，并用白名单分类覆盖前缀推断结果。"""
     if not lookup:
@@ -522,11 +743,16 @@ def filter_identity_items(
             (item.qname or "").lower(),
             (item.source_section or "").lower(),
         )
-        group = next((lookup[key] for key in candidates if key in lookup), None)
-        if group is None:
+        rule = next((lookup[key] for key in candidates if key in lookup), None)
+        if rule is None:
             hidden += 1
             continue
-        item.identity_group = group
+        if isinstance(rule, IdentityRule):
+            item.identity_group = rule.group
+            item.identity_subgroup = rule.subgroup
+            item.identity_order = rule.order
+        else:
+            item.identity_group = rule
         kept.append(item)
     return kept, hidden
 
@@ -580,6 +806,16 @@ def _display_name(name: str, strings: dict[str, str],
     if name and name.isdigit() and model_stem:
         return f"{name} [{model_stem}]"
     return name
+
+
+def _star_city_display_name(qname: str) -> str:
+    """星垂城三套宗派校服在 equipment.ini 里都叫“8月版本X门派装”，
+    这里按 QName 的 01/02/03 补回界面上的低/中/高身份名。"""
+    match = STAR_CITY_RE.match((qname or "").strip().lower())
+    if not match:
+        return ""
+    tier = STAR_CITY_TIERS.get(match.group(2), "")
+    return f"星垂城{tier}" if tier else ""
 
 
 def _norm_kind(kind: str) -> str:
@@ -664,7 +900,14 @@ def extract_data_files(
                 if entry is None:
                     continue
                 try:
-                    target.write_bytes(pkg.read_entry(entry))
+                    data = pkg.read_entry(entry)
+                    # 内容没变时不要重写，否则每次加载都会刷新 mtime，
+                    # 让目录解析缓存永远失效。
+                    unchanged = (target.is_file()
+                                 and target.stat().st_size == len(data)
+                                 and target.read_bytes() == data)
+                    if not unchanged:
+                        target.write_bytes(data)
                     found = True
                     break
                 except Exception as exc:  # noqa: BLE001
@@ -742,6 +985,29 @@ def _field(values: dict[str, str], art_fields: dict[str, str],
     return _find_key(values, names) or _find_key(art_fields, names)
 
 
+def _composite_effect_name(res_dir: Path, raw_model: str) -> str:
+    """读取 ``composite.ini`` -> ``effectmodel.ini`` 的模型自带特效名。"""
+    raw = (raw_model or "").replace("/", "\\")
+    if not raw.lower().endswith("\\composite"):
+        return ""
+    data = read_asset(res_dir, "res\\" + raw + ".ini")
+    if not data:
+        return ""
+    composite = parse_ini(decode_text(data)).get("COMPOSITE", {})
+    effect_path = (composite.get("EffectModel", "") or "").strip()
+    if not effect_path:
+        return ""
+    effect_data = read_asset(
+        res_dir, "res\\" + effect_path.replace("/", "\\"))
+    if not effect_data:
+        return ""
+    for section in parse_ini(decode_text(effect_data)).values():
+        name = (section.get("Name", "") or "").strip()
+        if name:
+            return name
+    return ""
+
+
 def _build_equipment_items(res_dir: Path, equipment: dict[str, dict[str, str]],
                            art: dict[str, dict[str, str]],
                            strings: dict[str, str]) -> tuple[list[ArtItem], int]:
@@ -779,6 +1045,12 @@ def _build_equipment_items(res_dir: Path, equipment: dict[str, dict[str, str]],
             [qname, section, values.get("ArtPack", ""),
              stem_of(male_model), stem_of(female_model), stem_of(male_icon)],
             model_stem)
+        # 星垂城校服在资源里统一叫“8月版本X门派装”，按 QName 还原低/中/高名。
+        star_match = STAR_CITY_RE.match((qname or section).strip().lower())
+        star_city_name = _star_city_display_name(qname or section)
+        if star_city_name:
+            name = star_city_name
+        star_tier = int(star_match.group(2)) if star_match else 0
         parts = []
         if male_model or female_model:
             parts.append(ModelPart(kind, male_model, female_model))
@@ -793,29 +1065,39 @@ def _build_equipment_items(res_dir: Path, equipment: dict[str, dict[str, str]],
             extra=values, male_model=male_model, female_model=female_model,
             male_icon=male_icon, female_icon=female_icon, parts=parts,
             category=category, subcategory=subcategory,
-            identity_group=identity_group, source_section=section,
+            identity_group=identity_group, identity_tier=star_tier,
+            source_section=section,
         ))
     return items, unresolved
 
 
 def _build_card_items(res_dir: Path, card: dict[str, dict[str, str]],
                       art: dict[str, dict[str, str]],
-                      strings: dict[str, str]) -> tuple[list[ArtItem], int]:
+                      strings: dict[str, str],
+                      action_effects: dict[str, list[str]] | None = None
+                      ) -> tuple[list[ArtItem], int]:
     items: list[ArtItem] = []
     unresolved = 0
     art_lower = {k.lower(): v for k, v in art.items()}
+    action_effects = action_effects or {}
     for section, values in card.items():
         if not section or not values:
             continue
         main_type = values.get("MainType", "")
-        label = _CARD_TYPE_LABELS.get(main_type, "风物志")
+        subtype = values.get("SubType", "")
+        if main_type.strip() == "5":
+            label = _CARD_SUBTYPE_LABELS.get(subtype.strip(), "挂件")
+        else:
+            label = _CARD_TYPE_LABELS.get(main_type, "风物志")
         category, subcategory, weapon_type = classify_card(
-            main_type, values.get("ItemType", ""), values.get("SubType", ""))
+            main_type, values.get("ItemType", ""), subtype)
         if category == CATEGORY_WEAPON:
             equip_type = (f"风物志·{weapon_type}" if weapon_type
                           else "风物志·武器")
         elif category == CATEGORY_MOUNT:
             equip_type = SUB_MOUNT
+        elif category == CATEGORY_WAIST:
+            equip_type = f"风物志·{CATEGORY_WAIST}"
         elif label == "风物志":
             equip_type = "风物志"
         else:
@@ -827,6 +1109,12 @@ def _build_card_items(res_dir: Path, card: dict[str, dict[str, str]],
         if not male_raw and not female_raw:
             male_raw = [(label, _find_key(art_fields, ("MaleModel",)))]
             female_raw = [(label, _find_key(art_fields, ("FemaleModel",)))]
+        model_effect = ""
+        for _kind, raw_path in (*male_raw, *female_raw):
+            if raw_path:
+                model_effect = _composite_effect_name(res_dir, raw_path)
+                if model_effect:
+                    break
         parts: list[ModelPart] = []
         for kind, male_path, female_path in _pair_card_parts(male_raw, female_raw):
             male_model = resolve_model_path(res_dir, male_path, kind) if male_path else ""
@@ -840,10 +1128,18 @@ def _build_card_items(res_dir: Path, card: dict[str, dict[str, str]],
         # 风物志卡牌图标统一在 gui\special\card\<段号>.png；实测 MainType 1/2/3
         # 全部命中。不能用 itemartstatic 的段号兜底：card.ini 的段号会和武器
         # 美术 ID 撞车，导致衣服/坐骑显示成武器图标。
+        # 极少数旧腰饰只在 gui_language.package 里保留同名卡图（如 1552），
+        # 主路径缺失时再查一次本地化目录；其它类型仍只认主路径。
         card_icon = ""
         if section.isdigit():
-            card_icon = resolve_asset_path(
-                res_dir, rf"gui\special\card\{section}.png")
+            icon_paths = [rf"gui\special\card\{section}.png"]
+            if category == CATEGORY_WAIST:
+                icon_paths.append(
+                    rf"gui\language\chineses\card\{section}.png")
+            for icon_rel in icon_paths:
+                card_icon = resolve_asset_path(res_dir, icon_rel)
+                if card_icon:
+                    break
         has_male = any(p.male for p in parts)
         has_female = any(p.female for p in parts)
         if card_icon:
@@ -880,8 +1176,69 @@ def _build_card_items(res_dir: Path, card: dict[str, dict[str, str]],
             male_icon=male_icon, female_icon=female_icon, parts=parts,
             category=category, subcategory=subcategory,
             weapon_type=weapon_type,
+            model_effect=model_effect,
+            action_effects=list(action_effects.get(section, [])),
         ))
     return items, unresolved
+
+
+_CATALOG_FILES = tuple(sorted({Path(path).name for path in DATA_FILES.values()}))
+
+
+def _catalog_signature(data_dir: Path) -> tuple:
+    rows = []
+    for name in _CATALOG_FILES:
+        path = data_dir / name
+        try:
+            stat = path.stat()
+            rows.append((name, stat.st_size, stat.st_mtime_ns))
+        except OSError:
+            rows.append((name, 0, 0))
+    return tuple(rows)
+
+
+def _source_package_signature(res_dir: Path) -> tuple:
+    """数据包签名：只包含 share/text/ini，不含换装会改写的模型包。"""
+    rows = []
+    for name in DATA_SOURCE_PACKAGES:
+        path = res_dir / name
+        try:
+            stat = path.stat()
+            rows.append((name, stat.st_size, stat.st_mtime_ns))
+        except OSError:
+            rows.append((name, 0, 0))
+    return tuple(rows)
+
+
+def _catalog_cache_key(res_dir: Path, data_dir: Path) -> str:
+    key = (os.path.normcase(os.path.abspath(str(res_dir))) + "|"
+           + os.path.normcase(os.path.abspath(str(data_dir))))
+    return cache_key("catalog:" + key)
+
+
+def _read_catalog_cache(res_dir: Path, data_dir: Path) -> dict | None:
+    payload = read_object("catalog", _catalog_cache_key(res_dir, data_dir),
+                          CATALOG_CACHE_SCHEMA)
+    if not isinstance(payload, dict):
+        return None
+    catalog = payload.get("catalog")
+    if not isinstance(catalog, Catalog):
+        return None
+    return payload
+
+
+def _cached_catalog(payload: dict, res_dir: Path, data_dir: Path) -> Catalog:
+    catalog: Catalog = payload["catalog"]
+    catalog.res_dir = res_dir
+    catalog.data_dir = data_dir
+    catalog.warnings = list(payload.get("warnings") or [])
+    return catalog
+
+
+def _save_catalog_cache(res_dir: Path, data_dir: Path,
+                        payload: dict) -> None:
+    write_object("catalog", _catalog_cache_key(res_dir, data_dir),
+                 CATALOG_CACHE_SCHEMA, payload)
 
 
 def load_catalog(
@@ -891,8 +1248,31 @@ def load_catalog(
     data_dir: str | Path | None = None,
 ) -> Catalog:
     res_dir = Path(res_dir)
+    data_dir_path = Path(data_dir) if data_dir else res_dir / "PckData"
+    source_signature = _source_package_signature(res_dir)
+    cached = _read_catalog_cache(res_dir, data_dir_path)
+    if cached is not None:
+        # 数据包没变、PckData 也没变时连提取都可以跳过。换装只会改模型包，
+        # 所以 share/text/ini 的签名保持稳定，二次加载基本是瞬间完成。
+        if (cached.get("source_signature") == source_signature
+                and cached.get("data_signature") == _catalog_signature(data_dir_path)):
+            stage = getattr(progress, "stage", None)
+            if stage:
+                stage("正在从缓存加载装备数据…")
+            return _cached_catalog(cached, res_dir, data_dir_path)
+
     data_dir_path, warnings = extract_data_files(
-        res_dir, progress=progress, data_dir=data_dir)
+        res_dir, progress=progress, data_dir=data_dir_path)
+    data_signature = _catalog_signature(data_dir_path)
+
+    if cached is not None:
+        # 提取过程中可能发现数据文件丢失 / 沿用旧文件；数据签名一致时仍可复用。
+        if (cached.get("source_signature") == source_signature
+                and cached.get("data_signature") == data_signature):
+            catalog = _cached_catalog(cached, res_dir, data_dir_path)
+            catalog.warnings = list(dict.fromkeys(
+                warnings + catalog.warnings))
+            return catalog
 
     def read_table(filename: str) -> str:
         path = data_dir_path / filename
@@ -911,22 +1291,35 @@ def load_catalog(
     attire_text = read_table("attire_origin.ini")
     attire_sections = parse_r_sections(attire_text)
     attire_meta = parse_ini(attire_text)
-    identity_lookup = build_identity_whitelist(attire_sections, attire_meta)
+    # 身份装二级分组的中文名在 text.package 的 interface/phrase 表里；
+    # 旧客户端或演示数据缺失时由 IDENTITY_SUBGROUP_LABELS 兜底。
+    section_labels: dict[str, str] = {}
+    for table_name in ("phrase.idres", "interface.idres"):
+        section_labels.update(
+            {k.lower(): v for k, v in
+             parse_key_values(read_table(table_name)).items()})
+    identity_rules = build_identity_rules(
+        attire_sections, attire_meta, section_labels)
     # 新版服装界面的“玩法”分类来自 fashion_suit.ini 的 [activity]，
     # 它不放在 attire_origin.ini 里；其它 section 含旧小体型/活动变体，不能整体采用。
     fashion_text = read_table("fashion_suit.ini")
     fashion_sections = parse_r_sections(fashion_text)
+    # 星垂城宗派校服：只从 fashion_suit 的宗派段补 newXX01..03 三档。
+    add_star_city_rules(identity_rules, fashion_sections, section_labels)
     for name in fashion_sections.get("activity", []):
         for part in str(name).split(","):
             key = part.strip().lower()
-            if key:
-                identity_lookup[key] = "玩法"
+            if key and key not in identity_rules:
+                identity_rules[key] = IdentityRule("玩法", "")
 
     items, unresolved_eq = _build_equipment_items(res_dir, equipment, art, strings)
     hidden_identity = 0
     if attire_sections:
-        items, hidden_identity = filter_identity_items(items, identity_lookup)
-    card_items, unresolved_card = _build_card_items(res_dir, card, art, strings)
+        items, hidden_identity = filter_identity_items(items, identity_rules)
+    card_items, unresolved_card = _build_card_items(
+        res_dir, card, art, strings,
+        action_effects=parse_card_effect_models(
+            decode_text(read_asset(res_dir, ACTION_EFFECT_PATH) or b"")))
     # 演示数据 / 旧配置里 card.ini 可能与 equipment.ini 指向同一个 QName 和模型；
     # 名称与主模型都相同时只保留装备条目，避免列表里出现两遍。
     existing = {(it.name.lower(), norm_rel(it.model)) for it in items}
@@ -944,8 +1337,15 @@ def load_catalog(
             "这些条目仍可浏览，但不会参与替换。")
     if not items:
         warnings.append("未能从资源中解析出装备数据（可能不是完整客户端或版本不同）。")
-    return Catalog(res_dir=res_dir, items=items, data_dir=data_dir_path,
-                   warnings=warnings)
+    catalog = Catalog(res_dir=res_dir, items=items, data_dir=data_dir_path,
+                      warnings=warnings)
+    _save_catalog_cache(res_dir, data_dir_path, {
+        "source_signature": source_signature,
+        "data_signature": data_signature,
+        "catalog": catalog,
+        "warnings": list(warnings),
+    })
+    return catalog
 
 
 # --------------------------------------------------------------------------- #

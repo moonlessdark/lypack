@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import struct
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from .cache import cache_dir
 from .dds import DDSError, decode_dds, downscale_rgba
 
 try:  # Pillow 为可选增强
@@ -26,10 +28,20 @@ class Preview:
     error: str | None = None
 
 
+# Pillow 的 DDS 解码器是原生实现，DXT1/3/5 实测比纯 Python 快 10~50 倍。
+# 只在确实是 DXT 时走 Pillow；未压缩 DDS 的 Pillow 解码器反而更慢。
+_DXT_FOURCC = {b"DXT1", b"DXT2", b"DXT3", b"DXT4", b"DXT5"}
+_DX10_DXT = {71, 72, 74, 75, 77, 78}
+
+
 def _cache_dir() -> Path:
-    d = Path(tempfile.gettempdir()) / "lypack_preview"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    try:
+        return cache_dir("preview")
+    except OSError:
+        # %LOCALAPPDATA% 不可写时退回临时目录，预览功能不能因此中断。
+        path = Path(tempfile.gettempdir()) / "lypack_preview"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
 
 
 def write_png(path: Path, w: int, h: int, rgb: bytes) -> None:
@@ -43,7 +55,7 @@ def write_png(path: Path, w: int, h: int, rgb: bytes) -> None:
         o = y * (stride + 1)
         raw[o] = 0
         raw[o + 1:o + 1 + stride] = rgb[y * stride:(y + 1) * stride]
-    comp = zlib.compress(bytes(raw), 1)  # 预览图只写临时目录，速度优先
+    comp = zlib.compress(bytes(raw), 1)  # 预览图只写缓存目录，速度优先
 
     def chunk(tag: bytes, data: bytes) -> bytes:
         return (struct.pack(">I", len(data)) + tag + data
@@ -78,27 +90,123 @@ def _rgba_to_rgb(w: int, h: int, rgba: bytes, bg=(32, 36, 42)) -> bytes:
     return bytes(out)
 
 
-def build_preview(src: str | os.PathLike, max_w: int = 720, max_h: int = 520) -> Preview:
-    src = Path(src)
-    if not src.is_file():
-        return Preview(None, error="文件不存在")
-    suffix = src.suffix.lower()
+def _dds_dimensions(data: bytes) -> tuple[int, int]:
+    if len(data) < 20:
+        return 0, 0
+    h, w = struct.unpack_from("<II", data, 12)
+    if 0 < w <= 32768 and 0 < h <= 32768:
+        return w, h
+    return 0, 0
+
+
+def _dds_is_dxt(data: bytes) -> bool:
+    if len(data) < 128:
+        return False
+    fourcc = data[84:88]
+    if fourcc == b"DX10":
+        if len(data) < 148:
+            return False
+        dxgi = struct.unpack_from("<I", data, 128)[0]
+        return dxgi in _DX10_DXT
+    return fourcc in _DXT_FOURCC
+
+
+def _save_pillow_preview(img, out: Path, max_w: int, max_h: int) -> tuple[int, int]:
+    """用 Pillow 缩放 / 合成透明背景并写出 PNG，返回原始尺寸。"""
+    img.load()
+    w, h = img.size
+    if img.mode not in ("RGB", "RGBA"):
+        img = img.convert("RGBA")
+    img.thumbnail((max_w, max_h), Image.LANCZOS)
+    if img.mode == "RGBA":
+        bg = Image.new("RGB", img.size, (32, 36, 42))
+        bg.paste(img, mask=img.split()[3])
+        bg.save(out, "PNG")
+    else:
+        img.convert("RGB").save(out, "PNG")
+    return w, h
+
+
+def sniff_suffix(data: bytes) -> str:
+    if data[:4] == b"DDS ":
+        return ".dds"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if data[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if data[:2] == b"BM":
+        return ".bmp"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif"
+    return ".bin"
+
+
+def build_preview_bytes(data: bytes, suffix: str = "",
+                         max_w: int = 720, max_h: int = 520) -> Preview:
+    """从内存字节生成预览；DDS 优先走 Pillow，纯 Python 作为回退。"""
+    suffix = (suffix or sniff_suffix(data)).lower()
     cache = _cache_dir()
     try:
         if suffix == ".dds":
-            data = src.read_bytes()
             digest = hashlib.blake2b(data, digest_size=10).hexdigest()
-            out = cache / f"dds_v2_{digest}.png"
-            if len(data) >= 20:
-                h, w = struct.unpack_from("<II", data, 12)
-                if out.is_file():
+            out = cache / f"dds_v3_{digest}.png"
+            w, h = _dds_dimensions(data)
+            if out.is_file() and w and h:
+                return Preview(out, w, h)
+            if HAS_PIL and _dds_is_dxt(data):
+                try:
+                    img = Image.open(io.BytesIO(data))
+                    w, h = _save_pillow_preview(img, out, max_w, max_h)
                     return Preview(out, w, h)
+                except Exception:  # noqa: BLE001 - 个别 DDS 变体回退纯 Python
+                    pass
             w, h, rgba = decode_dds(data)
             nw, nh, small = downscale_rgba(w, h, rgba, max_w, max_h)
             rgb = _rgba_to_rgb(nw, nh, small)
             write_png(out, nw, nh, rgb)
             return Preview(out, w, h)
 
+        digest = hashlib.blake2b(data, digest_size=10).hexdigest()
+        if HAS_PIL:
+            out = cache / f"img_v3_{digest}.png"
+            if out.is_file():
+                try:
+                    w, h = Image.open(io.BytesIO(data)).size
+                except Exception:
+                    w = h = 0
+                return Preview(out, w, h)
+            try:
+                img = Image.open(io.BytesIO(data))
+                w, h = _save_pillow_preview(img, out, max_w, max_h)
+                return Preview(out, w, h)
+            except Exception:  # noqa: BLE001
+                pass
+
+        if suffix in (".png", ".gif", ".ppm", ".pgm"):
+            out = cache / f"raw_v3_{digest}{suffix}"
+            if not out.is_file():
+                out.write_bytes(data)
+            return Preview(out)
+        return Preview(None, error="缺少 Pillow，无法预览该格式")
+    except DDSError as exc:
+        return Preview(None, error=str(exc))
+    except Exception as exc:  # noqa: BLE001
+        return Preview(None, error=f"无法预览：{exc}")
+
+
+def build_preview(src: str | os.PathLike, max_w: int = 720, max_h: int = 520) -> Preview:
+    src = Path(src)
+    if not src.is_file():
+        return Preview(None, error="文件不存在")
+    suffix = src.suffix.lower()
+    if suffix == ".dds":
+        try:
+            return build_preview_bytes(src.read_bytes(), ".dds", max_w, max_h)
+        except OSError as exc:
+            return Preview(None, error=f"无法读取：{exc}")
+
+    cache = _cache_dir()
+    try:
         if HAS_PIL:
             img = Image.open(src)
             img.load()
@@ -118,7 +226,5 @@ def build_preview(src: str | os.PathLike, max_w: int = 720, max_h: int = 520) ->
         if suffix in (".png", ".gif", ".ppm", ".pgm"):
             return Preview(src)
         return Preview(None, error="缺少 Pillow，无法预览该格式")
-    except DDSError as exc:
-        return Preview(None, error=str(exc))
     except Exception as exc:  # noqa: BLE001
         return Preview(None, error=f"无法预览：{exc}")

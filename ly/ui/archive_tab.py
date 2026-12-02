@@ -611,7 +611,7 @@ class ArchiveTab(tk.Frame):
 
         def work(progress):
             return extract_all(pkg, target,
-                               progress=progress,
+                               progress=progress, stage=progress.stage,
                                should_cancel=progress.cancelled)
 
         def done(files):
@@ -644,6 +644,10 @@ class ArchiveTab(tk.Frame):
             for i, row in enumerate(rows):
                 if progress.cancelled():
                     break
+                if i == 0:
+                    progress.stage(f"正在解压：{row.name}")
+                else:
+                    progress(i, len(rows), f"正在解压：{row.name}")
                 data = self._read_row_data(row)
                 if data is None:
                     continue
@@ -681,9 +685,11 @@ class ArchiveTab(tk.Frame):
         level = int(self.config.get("compress_level", 6))
 
         def work(progress):
+            progress.stage("正在整理要写入的条目…")
             entries = self._build_write_entries(pkg)
             return write_package(
                 path, entries, level=level, progress=progress,
+                stage=progress.stage,
                 should_cancel=progress.cancelled,
                 before_replace=(pkg.close if same_file else None))
 
@@ -779,6 +785,7 @@ class ArchiveTab(tk.Frame):
         self.status.start_progress(self._cancel_task)
 
         def work(progress):
+            progress.stage("正在扫描文件夹…")
             items = gather()
             entries: list[WriteEntry] = []
             for rel, path in items:
@@ -798,6 +805,7 @@ class ArchiveTab(tk.Frame):
                 reserved_field=template.reserved_field if template else 0,
                 tail=template.tail if template else 0,
                 progress=lambda d, t, m: progress(d, t, m),
+                stage=progress.stage,
                 should_cancel=progress.cancelled,
                 before_replace=(template.close if template else None))
 

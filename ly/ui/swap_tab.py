@@ -1,32 +1,34 @@
 """换装（基础版）页面。
 
 还原旧版“换装伴侣”的流程：加载 res 数据 -> 选择当前装备与目标装备 ->
-修改 obj_char.package 中对应的模型/贴图条目，并记录哪些装备已被替换。
+修改模型所在资源包（obj_char_b / obj_char_g / obj_weapon 等）中的对应条目，
+并记录哪些装备已被替换。
 """
 
 from __future__ import annotations
 
 import os
-import shutil
 import tkinter as tk
 from collections import OrderedDict
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from ..core import backup as backup_util
-from ..core import gameproc, recover, swapper
+from ..core import backupmeta, gameproc, recover, swapper
 from ..core.catalog import (
     CATEGORY_CLOTHING,
     CATEGORY_MOUNT,
+    CATEGORY_WAIST,
     CATEGORY_WEAPON,
     IDENTITY_GROUPS,
     SUB_CARD_CLOTHING,
+    SUB_CARD_WAIST,
     SUB_IDENTITY,
     WEAPON_TYPES,
 )
 from ..core.history import SwapHistory, SwapRecord, normalize_dir
 from ..core.pck import human_size
-from ..core.respaths import find_asset_exact
+from ..core.respaths import clear_asset_index, find_asset_exact
 from ..core.swapper import OBJ_PACKAGE, ArtItem, Catalog
 from ..core.worker import BackgroundTask
 from .theme import Theme
@@ -145,7 +147,7 @@ class EquipPicker(tk.Frame):
 
         self.detail = {}
         self._detail_full: dict[str, str] = {}
-        for label in ("名称", "图标", "模型", "贴图", "类型", "状态"):
+        for label in ("名称", "图标", "模型", "贴图", "特效", "类型", "状态"):
             row = tk.Frame(right, bg=theme.colors["surface"])
             row.pack(fill="x", pady=px(1))
             tk.Label(row, text=label, width=4, anchor="e", bg=theme.colors["surface"],
@@ -171,7 +173,7 @@ class EquipPicker(tk.Frame):
             self.current = None
             self.thumb.delete("all")
             self._photo = None
-            for key in ("名称", "图标", "模型", "贴图", "类型", "状态"):
+            for key in ("名称", "图标", "模型", "贴图", "特效", "类型", "状态"):
                 self._set_detail_value(key, "-")
 
     def set_gender(self, gender: str | None) -> None:
@@ -191,7 +193,7 @@ class EquipPicker(tk.Frame):
         self._thumb_key = None
         self._refresh_list()
         self._detail_full.clear()
-        for key in ("名称", "图标", "模型", "贴图", "类型", "状态"):
+        for key in ("名称", "图标", "模型", "贴图", "特效", "类型", "状态"):
             self._detail_full[key] = "-"
             self.detail[key].configure(text="-")
         self.thumb.delete("all")
@@ -226,9 +228,18 @@ class EquipPicker(tk.Frame):
                                       identity_group=identity_group,
                                       weapon_type=weapon_type):
             self.items.append(it)
-            tag = f"  [{it.type_label}]" if it.type_label else ""
+            # 身份装按门派/势力分组后，在行首显示二级分组，长名称也一眼能看出
+            # 属于哪个门派；行尾只保留一级分类，避免重复。
+            prefix = ""
+            type_label = it.type_label
+            if it.subcategory == SUB_IDENTITY and it.identity_subgroup:
+                prefix = f"{it.identity_subgroup} · "
+                type_label = f"身份装·{it.identity_group or '其他'}"
+            tag = f"  [{type_label}]" if type_label else ""
             replaced = self.badges.get(it.key)
-            labels.append(f"{'✓ ' if replaced else ''}{it.label}{tag}")
+            effect = "✦ " if it.effect_label else ""
+            labels.append(
+                f"{'✓ ' if replaced else ''}{effect}{prefix}{it.label}{tag}")
             if replaced:
                 replaced_rows.append(len(labels) - 1)
         if labels:
@@ -249,6 +260,7 @@ class EquipPicker(tk.Frame):
         self._set_detail_value("图标", it.icon)
         self._set_detail_value("模型", it.model)
         self._set_detail_value("贴图", it.art_pack)
+        self._set_detail_value("特效", it.effect_label)
         self._set_detail_value("类型", it.type_label)
         record = self.badges.get(it.key)
         if record:
@@ -409,7 +421,7 @@ class SwapTab(tk.Frame):
         self.history = SwapHistory(config)
         self.gender_var = tk.StringVar(
             value="男" if config.get("swap_gender") == "male" else "女")
-        self.type_var = tk.StringVar(value="全部")
+        self.type_var = tk.StringVar(value=CATEGORY_CLOTHING)
         self.class_var = tk.StringVar(value="全部")
         self.sub_var = tk.StringVar(value="全部")
         self.part_var = tk.StringVar(value="整套")
@@ -448,6 +460,8 @@ class SwapTab(tk.Frame):
             classes = ("风物志武器",)
         elif type_ == CATEGORY_MOUNT:
             classes = ("战马",)
+        elif type_ == CATEGORY_WAIST:
+            classes = (SUB_CARD_WAIST,)
         else:
             classes = ("全部",)
         self.class_box.configure(values=classes)
@@ -473,9 +487,7 @@ class SwapTab(tk.Frame):
                    and self.class_var.get() == "风物志服装")
         if visible:
             if not self.part_frame.winfo_manager():
-                before = (self.gender_frame
-                          if self.gender_frame.winfo_manager() else self.filter_info)
-                self.part_frame.pack(side="left", before=before)
+                self.part_frame.pack(side="left", before=self.filter_info)
         else:
             self.part_frame.pack_forget()
 
@@ -498,7 +510,8 @@ class SwapTab(tk.Frame):
         """性别是服装专属条件：其他类型直接隐藏，避免误以为武器/坐骑也分性别。"""
         if self.type_var.get() == CATEGORY_CLOTHING:
             if not self.gender_frame.winfo_manager():
-                self.gender_frame.pack(side="left", before=self.filter_info)
+                # 性别紧跟在“类型”后面；分类/细分之后才是部件与说明。
+                self.gender_frame.pack(side="left", before=self.class_label)
         else:
             self.gender_frame.pack_forget()
 
@@ -537,10 +550,13 @@ class SwapTab(tk.Frame):
                 weapon_type = sub
         elif type_ == CATEGORY_MOUNT:
             category = CATEGORY_MOUNT
+        elif type_ == CATEGORY_WAIST:
+            category = CATEGORY_WAIST
+            subcategory = SUB_CARD_WAIST
         return category, subcategory, identity_group, weapon_type
 
     def _apply_filters(self) -> None:
-        # 性别只在对“服装”筛选时生效；切到武器/坐骑/全部时显式解除，
+        # 性别只在对“服装”筛选时生效；切到武器/坐骑时显式解除，
         # 否则会残留上一次的性别条件。
         gender = (self._gender_key()
                   if self.type_var.get() == CATEGORY_CLOTHING else None)
@@ -550,9 +566,21 @@ class SwapTab(tk.Frame):
         self.left.set_filter(*values)
         self.right.set_filter(*values)
 
-    def _reset_filters(self) -> None:
-        """定位记录 / 清单项前先回到“全部”，避免目标被当前筛选隐藏。"""
-        self.type_var.set("全部")
+    @staticmethod
+    def _type_label_for_item(item: ArtItem | None) -> str:
+        """把目标条目映射回“类型”下拉框的值；未知类型按服装处理。"""
+        if item is not None:
+            if item.category == CATEGORY_WEAPON:
+                return CATEGORY_WEAPON
+            if item.category == CATEGORY_MOUNT:
+                return CATEGORY_MOUNT
+            if item.category == CATEGORY_WAIST:
+                return CATEGORY_WAIST
+        return CATEGORY_CLOTHING
+
+    def _reset_filters(self, item: ArtItem | None = None) -> None:
+        """定位记录 / 清单项前切换到目标所属类型，避免目标被当前筛选隐藏。"""
+        self.type_var.set(self._type_label_for_item(item))
         self.class_var.set("全部")
         self.sub_var.set("全部")
         self._refresh_filter_options()
@@ -574,8 +602,8 @@ class SwapTab(tk.Frame):
         info = tk.Label(top, text="ⓘ", bg=c["surface"], fg=c["muted"],
                         font=self.theme.font_small, cursor="hand2")
         info.pack(side="left", padx=(0, px(8)), pady=px(10))
-        ToolTip(info, "修改前工具会自动备份涉及的模型包；批量应用时每个包只写一次、只备份 1 次。\n"
-                      "每次应用都会记录在“替换记录”中。\n"
+        ToolTip(info, "第一次修改某个模型包前会生成 orig_bak 原始备份；之后不再为每次应用复制整包。\n"
+                      "批量应用时每个包只写一次；换装记录可在“替换记录”中查看。\n"
                       "模型包较大（3GB 级），首次修改前请确认磁盘空间。")
         self.res_var = tk.StringVar(value=self.config.get("res_dir", ""))
         tk.Entry(top, textvariable=self.res_var, state="readonly", bd=0,
@@ -601,15 +629,20 @@ class SwapTab(tk.Frame):
                                                   padx=(px(14), px(4)),
                                                   pady=px(8))
         self.type_box = ttk.Combobox(
-            filters, textvariable=self.type_var, values=("全部", "服装", "武器", "坐骑"),
+            filters, textvariable=self.type_var,
+            values=(CATEGORY_CLOTHING, CATEGORY_WEAPON, CATEGORY_MOUNT,
+                    CATEGORY_WAIST),
             width=6, state="readonly", font=self.theme.font_small)
         self.type_box.pack(side="left", padx=(0, px(12)))
         self.type_box.bind("<<ComboboxSelected>>", self._on_type_change)
-        ToolTip(self.type_box, "只替换同一类型：服装→服装、武器→武器、坐骑→坐骑。")
+        ToolTip(self.type_box,
+                "只替换同一类型：服装→服装、武器→武器、坐骑→坐骑、腰饰→腰饰。\n"
+                "“全部”选项会在后续“自由搭配”模式开放。")
 
-        tk.Label(filters, text="分类", bg=c["surface"], fg=c["muted"],
-                 font=self.theme.font_small).pack(side="left",
-                                                  padx=(0, px(4)))
+        self.class_label = tk.Label(
+            filters, text="分类", bg=c["surface"], fg=c["muted"],
+            font=self.theme.font_small)
+        self.class_label.pack(side="left", padx=(0, px(4)))
         self.class_box = ttk.Combobox(
             filters, textvariable=self.class_var, values=("全部",),
             width=10, state="readonly", font=self.theme.font_small)
@@ -633,8 +666,10 @@ class SwapTab(tk.Frame):
                               padx=(0, px(14)))
         ToolTip(self.filter_info,
                 "身份装是一整身模型，风物志服装由衣/帽/裤/鞋多个部件组成，两者不能互转。\n"
+                "身份装列表按门派/势力/世家分组排序；星垂城校服在所属门派下按低/中/高排列。\n"
                 "风物志服装缺少头部时，只替换它实际拥有的部件，头部保持原样。\n"
-                "武器只允许同类型替换（单剑不能换成双剑）；服装必须支持当前性别。")
+                "武器只允许同类型替换（单剑不能换成双剑）；服装必须支持当前性别。\n"
+                "腰饰只允许风物志腰饰之间互换，不会与服装或其它挂件混排。")
 
         # 部件选择只对“风物志服装”生效：衣服与头部可以分开替换。
         self.part_frame = tk.Frame(filters, bg=c["surface"])
@@ -667,7 +702,7 @@ class SwapTab(tk.Frame):
                 "只对服装生效：只显示/替换所选性别的服装。\n"
                 "武器、坐骑不区分性别；身份装与风物志服装也不能跨性别替换。\n"
                 "少林等男性门派装选“男”，峨眉等女性门派装选“女”。")
-        self.gender_frame.pack(side="left", before=self.filter_info)
+        self.gender_frame.pack(side="left", before=self.class_label)
 
         panes = tk.Frame(outer, bg=c["bg"])
         panes.pack(fill="both", expand=True)
@@ -683,7 +718,7 @@ class SwapTab(tk.Frame):
 
         self.actions = tk.Frame(outer, bg=c["bg"])
         self.actions.pack(fill="x", pady=(px(8), 0))
-        RoundButton(self.actions, self.theme, "改回原来",
+        RoundButton(self.actions, self.theme, "恢复到最初状态",
                     command=self.restore).pack(side="left")
         RoundButton(self.actions, self.theme, "＋ 加入待修改", variant="soft",
                     command=self.add_pending).pack(side="left", padx=(px(8), 0))
@@ -741,15 +776,15 @@ class SwapTab(tk.Frame):
         columns = ("source", "target", "type")
         self.pending_tree = ttk.Treeview(table, columns=columns, show="headings",
                                          height=4, selectmode="extended")
-        for col, text, width_, anchor, stretch in (
-            ("source", "当前装备（将被改写）", 300, "w", True),
-            ("target", "改为外观", 300, "w", True),
-            ("type", "类型", 120, "w", False),
+        for col, text, width_, stretch in (
+            ("source", "当前装备（将被改写）", 300, False),
+            ("target", "改为外观", 300, False),
+            ("type", "类型", 150, False),
         ):
-            self.pending_tree.heading(col, text=text)
+            self.pending_tree.heading(col, text=text, anchor="center")
             self.pending_tree.column(
                 col, width=fit_column_width(self.theme, width_, text),
-                anchor=anchor, stretch=stretch)
+                anchor="center", stretch=stretch)
         sb = ttk.Scrollbar(table, orient="vertical",
                            command=self.pending_tree.yview)
         self.pending_tree.configure(yscrollcommand=sb.set)
@@ -759,21 +794,22 @@ class SwapTab(tk.Frame):
 
         footer = tk.Frame(self.pending_body, bg=c["surface"])
         footer.pack(fill="x", padx=px(16), pady=(0, px(10)))
+        gap = px(8)
         RoundButton(footer, self.theme, "删除选中", variant="ghost",
                     command=self._remove_pending).pack(side="left")
         RoundButton(footer, self.theme, "清空清单", variant="ghost",
                     command=self._clear_pending).pack(side="left",
-                                                     padx=(px(6), 0))
-        self.pending_info = tk.Label(footer, text="应用时按包各写一次、各备份 1 次",
+                                                     padx=(gap, 0))
+        self.pending_info = tk.Label(footer, text="应用时按包各写一次；首次生成原始备份",
                                      bg=c["surface"], fg=c["muted"],
                                      font=self.theme.font_small)
         self.pending_info.pack(side="left", padx=(px(12), 0))
         RoundButton(footer, self.theme, "关闭",
                     command=self._collapse_pending).pack(side="right",
-                                                         padx=(0, px(8)))
+                                                         padx=(gap, 0))
         self.drawer_apply_button = RoundButton(
             footer, self.theme, "应用修改", variant="primary", command=self.apply)
-        self.drawer_apply_button.pack(side="right")
+        self.drawer_apply_button.pack(side="right", padx=(gap, 0))
 
     def _build_history_drawer(self, parent: tk.Misc, c: dict[str, str]) -> None:
         """与待修改清单共用同一种底部抽屉样式。"""
@@ -801,22 +837,23 @@ class SwapTab(tk.Frame):
 
         table = tk.Frame(self.history_body, bg=c["surface"])
         table.pack(fill="both", expand=True, padx=px(16), pady=(0, px(6)))
-        columns = ("source", "target", "type", "replaced", "batch", "time")
+        columns = ("source", "target", "type", "status", "replaced", "batch", "time")
         self.history_tree = ttk.Treeview(table, columns=columns,
                                          show="headings", height=4,
                                          selectmode="browse")
-        for col, text, width_, anchor, stretch in (
-            ("source", "当前装备（原始外观）", 220, "w", True),
-            ("target", "已替换为", 220, "w", True),
-            ("type", "类型", 90, "w", False),
-            ("replaced", "资源数", 65, "center", False),
-            ("batch", "批次", 80, "center", False),
-            ("time", "修改时间", 150, "w", False),
+        for col, text, width_, stretch in (
+            ("source", "当前装备（原始外观）", 280, False),
+            ("target", "已替换为", 280, False),
+            ("type", "类型", 140, False),
+            ("status", "状态", 95, False),
+            ("replaced", "资源数", 60, False),
+            ("batch", "批次", 70, False),
+            ("time", "修改时间", 145, False),
         ):
-            self.history_tree.heading(col, text=text)
+            self.history_tree.heading(col, text=text, anchor="center")
             self.history_tree.column(
                 col, width=fit_column_width(self.theme, width_, text),
-                anchor=anchor, stretch=stretch)
+                anchor="center", stretch=stretch)
         sb = ttk.Scrollbar(table, orient="vertical",
                            command=self.history_tree.yview)
         self.history_tree.configure(yscrollcommand=sb.set)
@@ -826,6 +863,7 @@ class SwapTab(tk.Frame):
 
         footer = tk.Frame(self.history_body, bg=c["surface"])
         footer.pack(fill="x", padx=px(16), pady=(0, px(10)))
+        gap = px(8)
         RoundButton(footer, self.theme, "清空记录", variant="ghost",
                     command=self._clear_history).pack(side="left")
         self.history_info = tk.Label(
@@ -833,12 +871,17 @@ class SwapTab(tk.Frame):
             fg=c["muted"], font=self.theme.font_small)
         self.history_info.pack(side="left", padx=(px(12), 0))
         RoundButton(footer, self.theme, "关闭",
-                    command=self._collapse_history).pack(side="right")
-        RoundButton(footer, self.theme, "恢复这一项", variant="primary",
+                    command=self._collapse_history).pack(side="right",
+                                                         padx=(gap, 0))
+        RoundButton(footer, self.theme, "重新应用待处理", variant="primary",
+                    command=self._reapply_pending).pack(side="right",
+                                                        padx=(gap, 0))
+        RoundButton(footer, self.theme, "恢复这一项",
                     command=self._restore_history_record).pack(side="right",
-                                                               padx=(0, px(8)))
+                                                               padx=(gap, 0))
         RoundButton(footer, self.theme, "定位到选择框",
-                    command=self._locate_history).pack(side="right")
+                    command=self._locate_history).pack(side="right",
+                                                       padx=(gap, 0))
 
     def _refresh_pending(self) -> None:
         """刷新清单表格、按钮文字与摘要（不改变抽屉开合状态）。"""
@@ -864,9 +907,9 @@ class SwapTab(tk.Frame):
             self.pending_toggle.configure(text="待修改清单 ▾")
         if count > 1:
             self.pending_info.configure(
-                text=f"共 {count} 项；应用时一次性写入，只备份 1 次")
+                text=f"共 {count} 项；应用时一次性写入，首次生成原始备份")
         else:
-            self.pending_info.configure(text="应用时一次性写入，只备份 1 次")
+            self.pending_info.configure(text="应用时一次性写入，首次生成原始备份")
 
     # ------------------------------------------------------------- 抽屉
     def _drawer_height(self) -> int:
@@ -1132,7 +1175,7 @@ class SwapTab(tk.Frame):
         if not (0 <= index < len(self.pending)):
             return
         src, dst = self.pending[index]
-        self._reset_filters()
+        self._reset_filters(src)
         self.left.select_item(src)
         self.right.select_item(dst)
         self.status.set_message(f"已定位：{src.label} → {dst.label}")
@@ -1207,11 +1250,12 @@ class SwapTab(tk.Frame):
         """从配置读取记录，刷新摘要、列表标记与底部抽屉。"""
         res = self.res_var.get().strip()
         records = self.history.current_records(res) if res else []
+        pending = self.history.pending_records(res) if res else []
 
-        self._sync_history_button(len(records))
+        self._sync_history_button(len(records) + len(pending))
         self._sync_badges(records)
         if self._history_expanded:
-            self._refresh_history_drawer(records)
+            self._refresh_history_drawer(records + pending)
 
     def _refresh_history_drawer(
             self, records: list[SwapRecord] | None = None) -> None:
@@ -1226,14 +1270,25 @@ class SwapTab(tk.Frame):
                 rec.source_label or rec.source_key,
                 rec.target_label or rec.target_key,
                 rec.source_type or "-",
+                rec.status_label,
                 rec.replaced,
                 rec.batch_label,
                 rec.time,
             ))
             self.history_ids[iid] = rec
-        self.history_count_label.configure(text=f"{len(records)} 项")
-        self.history_summary_label.configure(
-            text=self._history_summary(records))
+        active = [rec for rec in records if rec.status != "pending"]
+        pending = [rec for rec in records if rec.status == "pending"]
+        if pending:
+            self.history_count_label.configure(
+                text=f"{len(active)} 项已应用 · {len(pending)} 项待处理")
+        else:
+            self.history_count_label.configure(text=f"{len(active)} 项")
+        if not active and pending:
+            self.history_summary_label.configure(
+                text=f"有 {len(pending)} 项旧版本换装待重新应用")
+        else:
+            self.history_summary_label.configure(
+                text=self._history_summary(active))
 
         # 尽量保留当前选择；首次打开时默认选中最近一条
         children = self.history_tree.get_children()
@@ -1290,14 +1345,15 @@ class SwapTab(tk.Frame):
 
     def _clear_history(self) -> None:
         res = self.res_var.get().strip()
-        records = self.history.current_records(res) if res else []
+        records = (self.history.current_records(res)
+                   + self.history.pending_records(res)) if res else []
         if not records:
             messagebox.showinfo("提示", "当前没有换装记录。", parent=self)
             return
         if not messagebox.askyesno(
                 "清空记录",
-                "只清除“已替换记录”列表，不会还原 obj_char.package。\n"
-                "如果想把外观改回去，请使用“改回原来”。\n\n是否继续？",
+                "只清除“已替换记录”列表，不会还原已修改的资源包。\n"
+                "如果想把外观改回去，请使用“恢复到最初状态”。\n\n是否继续？",
                 parent=self):
             return
         self.history.clear(res)
@@ -1309,9 +1365,9 @@ class SwapTab(tk.Frame):
         if not self.catalog:
             messagebox.showinfo("提示", "请先加载数据。", parent=self)
             return
-        self._reset_filters()
         src = next((it for it in self.catalog.items if it.key == rec.source_key), None)
         dst = next((it for it in self.catalog.items if it.key == rec.target_key), None)
+        self._reset_filters(src or dst)
         if src is not None:
             self.left.select_item(src)
         if dst is not None:
@@ -1327,6 +1383,13 @@ class SwapTab(tk.Frame):
             return
         rec = self.history_ids.get(sel[0])
         if rec is None:
+            return
+        if rec.status == "pending":
+            messagebox.showinfo(
+                "待重新应用",
+                "这条记录来自旧游戏版本，当前没有应用。\n"
+                "请先点击“重新应用待处理”，或重新选择外观。",
+                parent=self)
             return
         res = self.res_var.get().strip()
         if not res:
@@ -1352,7 +1415,17 @@ class SwapTab(tk.Frame):
             messagebox.showinfo(
                 "没有原始备份",
                 f"以下资源包缺少原始备份，无法按记录恢复：\n{listed}\n\n"
-                "请使用“改回原来”选择还原点。", parent=self)
+                "请使用“恢复到最初状态”重建基线或恢复。", parent=self)
+            return
+        stale = [pkg for pkg in packages
+                 if backupmeta.state(pkg) == "stale"]
+        if stale:
+            listed = "\n".join(f"  · {pkg.name}" for pkg in stale[:5])
+            messagebox.showwarning(
+                "游戏资源已更新",
+                f"以下资源包已被游戏更新或外部工具修改：\n{listed}\n\n"
+                "原始备份已经过期，请先在“恢复到最初状态”里重建原始基线。",
+                parent=self)
             return
 
         conflicts = recover.find_conflicts(
@@ -1387,7 +1460,8 @@ class SwapTab(tk.Frame):
                 f"{preview}\n\n"
                 f"数据来源：{sources} 的原始备份\n"
                 "实际只写回包内存在的条目；其他已替换装备保持不变。\n"
-                "恢复前会自动备份当前文件，完成后会清除这件装备的换装记录。\n\n"
+                "恢复前会覆盖保存 <包名>.restore_bak 安全快照，"
+                "完成后会清除这件装备的换装记录。\n\n"
                 "是否继续？",
                 parent=self):
             return
@@ -1395,12 +1469,11 @@ class SwapTab(tk.Frame):
         # 资源包页可能正打开着这些文件，先关闭 mmap
         for pkg in packages:
             self._close_archive_package(pkg)
-        keep = self._backup_keep()
         self.status.start_progress(self._cancel)
 
         def work(progress):
             return recover.restore_record_in_res(
-                res_dir, rec, progress=progress, backup_keep=keep)
+                res_dir, rec, progress=progress)
 
         def done(result: recover.RestoreResult) -> None:
             label = rec.source_label or rec.source_key
@@ -1409,7 +1482,7 @@ class SwapTab(tk.Frame):
             self.history.remove(res, rec.source_key)
             self._refresh_history()
             self.history_info.configure(text=f"已恢复：{label}")
-            extra = (f"\n已保存恢复前快照：{result.safety.name}"
+            extra = (f"\n已保存还原前安全快照：{result.safety.name}"
                      if result.safety is not None else "")
             source_names = "、".join(p.name for p in (result.sources or [result.source]))
             skipped = (f"\n跳过（当前包与原始备份均无）：{len(result.skipped)} 个条目"
@@ -1424,6 +1497,123 @@ class SwapTab(tk.Frame):
         self._task = BackgroundTask(self, work, on_done=done,
                                     on_error=self._error,
                                     on_progress=self.status.update_progress).start()
+
+    def _reapply_pending(self) -> None:
+        """把旧基线留下的记录重新应用到当前客户端。"""
+        res = self.res_var.get().strip()
+        if not res:
+            messagebox.showinfo("提示", "请先选择游戏 res 目录。", parent=self)
+            return
+        pending = self.history.pending_records(res)
+        if not pending:
+            messagebox.showinfo("提示", "当前没有待重新应用的记录。", parent=self)
+            return
+        if not self.catalog:
+            messagebox.showinfo("提示", "请先加载装备数据。", parent=self)
+            return
+
+        pairs: list[tuple[ArtItem, ArtItem]] = []
+        by_pair: dict[tuple[str, str], SwapRecord] = {}
+        missing: list[str] = []
+        for rec in pending:
+            src = self.catalog.find_by_key(rec.source_key)
+            dst = self.catalog.find_by_key(rec.target_key)
+            if src is None or dst is None:
+                missing.append(
+                    f"  · {rec.source_label or rec.source_key} → "
+                    f"{rec.target_label or rec.target_key}")
+                continue
+            pairs.append((src, dst))
+            by_pair[(src.key, dst.key)] = rec
+
+        if not pairs:
+            messagebox.showerror(
+                "无法重新应用",
+                "待处理记录对应的装备已经不在当前客户端数据中：\n"
+                + "\n".join(missing[:8]), parent=self)
+            return
+        if missing and not messagebox.askyesno(
+                "部分记录无法重新应用",
+                f"有 {len(missing)} 条记录的目标装备已不在当前数据中：\n"
+                + "\n".join(missing[:8])
+                + "\n\n是否只重新应用其余记录？", parent=self):
+            return
+
+        batch = swapper.plan_batch(
+            self.catalog, pairs, gender=self._gender_key(),
+            part_scope=self._part_scope())
+        if batch.conflicts:
+            messagebox.showerror(
+                "无法重新应用", "\n\n".join(batch.conflicts[:6]), parent=self)
+            return
+        if not batch.plans:
+            messagebox.showinfo("提示", "没有可重新应用的记录。", parent=self)
+            return
+        if not self._prepare_stale_packages(self.catalog.res_dir, batch.packages):
+            return
+        if not self._require_game_closed():
+            return
+
+        lines = "\n".join(
+            f"  {p.original.label} → {p.target.label}"
+            for p in batch.plans[:12]
+            if p.original is not None and p.target is not None)
+        if len(batch.plans) > 12:
+            lines += f"\n  … 共 {len(batch.plans)} 项"
+        if not messagebox.askyesno(
+                "重新应用待处理记录",
+                f"将在当前客户端上重新应用 {len(batch.plans)} 项换装：\n"
+                f"{lines}\n\n是否继续？", parent=self):
+            return
+
+        backup_holder: dict[str, list[str]] = {"names": []}
+        self.status.start_progress(self._cancel)
+
+        def work(progress):
+            return swapper.apply_batch(
+                self.catalog, batch, progress=progress, backup=True,
+                on_backup=lambda p: backup_holder["names"].append(p.name))
+
+        def done(result) -> None:
+            applied, log = result
+            if not applied:
+                self.status.stop_progress("没有可应用的记录")
+                messagebox.showinfo("重新应用完成",
+                                    "\n".join(log[:20]), parent=self)
+                return
+            done_records: list[SwapRecord] = []
+            entries = []
+            entry_packages = []
+            for plan, count in applied:
+                rec = by_pair.get((plan.original.key, plan.target.key))
+                if rec is not None:
+                    done_records.append(rec)
+                entries.append((plan.original, plan.target, count,
+                                plan.replacements))
+                names = {p.name for p in plan.packages}
+                for pkg, _dst, _src, _data in plan.additions:
+                    names.add(Path(pkg).name)
+                entry_packages.append(sorted(names))
+            self.history.remove_pending(
+                self.catalog.res_dir, [r.source_key for r in done_records])
+            self.history.add_batch(
+                self.catalog.res_dir, entries,
+                backup=";".join(backup_holder["names"]),
+                packages=[p.name for p in batch.packages],
+                entry_packages=entry_packages)
+            self._refresh_history()
+            self.status.stop_progress(
+                f"已重新应用 {len(applied)} 项")
+            messagebox.showinfo(
+                "重新应用完成",
+                f"已重新应用 {len(applied)} 项换装。\n"
+                f"仍有 {len(missing)} 条记录因装备不存在而保留待处理。"
+                if missing else f"已重新应用 {len(applied)} 项换装。",
+                parent=self)
+
+        self._task = BackgroundTask(
+            self, work, on_done=done, on_error=self._error,
+            on_progress=self.status.update_progress).start()
 
     # ------------------------------------------------------------- 数据
     def choose_res(self) -> None:
@@ -1481,6 +1671,24 @@ class SwapTab(tk.Frame):
             if cat.warnings:
                 messagebox.showwarning("加载提示",
                                        "\n".join(cat.warnings[:8]), parent=self)
+            stale = [package
+                     for group in backup_util.restore_groups(cat.res_dir)
+                     for package in group.packages
+                     if backupmeta.state(package) == "stale"]
+            if stale:
+                changed = self.history.mark_pending_for_packages(
+                    cat.res_dir, [pkg.name for pkg in stale],
+                    reason="游戏资源已更新")
+                if changed:
+                    self._refresh_history()
+                listed = "\n".join(f"  · {pkg.name}" for pkg in stale[:6])
+                messagebox.showwarning(
+                    "检测到游戏资源更新",
+                    "以下资源包的原始备份来自旧版本：\n"
+                    f"{listed}\n\n"
+                    "相关换装记录已标记为“待重新应用”。请打开"
+                    "“恢复到最初状态”，以当前包重建原始基线后再重新应用。",
+                    parent=self)
 
         self._task = BackgroundTask(self, work, on_done=done, on_error=self._error,
                                     on_progress=self.status.update_progress).start()
@@ -1504,6 +1712,38 @@ class SwapTab(tk.Frame):
             "游戏运行时替换文件可能被占用，也可能导致客户端资源异常或闪退。",
             parent=parent or self)
         return False
+
+    def _prepare_stale_packages(self, res_dir: Path,
+                                packages: list[Path]) -> bool:
+        """写包前检查原始备份是否仍对应当前游戏版本。"""
+        stale = [pkg for pkg in packages
+                 if backupmeta.state(pkg) == "stale"]
+        if not stale:
+            return True
+        listed = "\n".join(f"  · {pkg.name}" for pkg in stale[:6])
+        if not messagebox.askyesno(
+                "游戏资源已更新",
+                "检测到以下资源包已被游戏更新或外部工具修改：\n"
+                f"{listed}\n\n"
+                "旧原始备份已经不能作为当前版本的“最初状态”。\n"
+                "继续前会以当前包重建原始基线，旧的换装记录将标记为"
+                "“待重新应用”。\n\n是否继续？",
+                parent=self, icon="warning"):
+            return False
+        try:
+            for pkg in stale:
+                self._close_archive_package(pkg)
+                backup_util.rebase_original(pkg)
+            self.history.mark_pending_for_packages(
+                res_dir, [pkg.name for pkg in stale],
+                reason="游戏资源更新后重建基线")
+        except OSError as exc:
+            messagebox.showerror("重建基线失败", str(exc), parent=self)
+            return False
+        self._refresh_history()
+        self.status.set_message(
+            f"已以当前包重建 {len(stale)} 个原始基线")
+        return True
 
     def apply(self) -> None:
         if not self.catalog:
@@ -1541,6 +1781,8 @@ class SwapTab(tk.Frame):
         if not batch.plans:
             messagebox.showinfo("提示", "没有可执行的修改。", parent=self)
             return
+        if not self._prepare_stale_packages(catalog.res_dir, batch.packages):
+            return
 
         lines = "\n".join(
             f"  {p.original.label} → {p.target.label}"
@@ -1551,9 +1793,10 @@ class SwapTab(tk.Frame):
         package_names = "、".join(p.name for p in batch.packages) or OBJ_PACKAGE
         if len(batch.plans) > 1:
             detail = (f"将一次性写入 {package_names}，"
-                      f"整批每个包只生成 1 份备份（共 {len(batch.plans)} 项）。")
+                      f"整批每个包只写一次（共 {len(batch.plans)} 项；"
+                      "首次修改的包会生成 orig_bak）。")
         else:
-            detail = f"这会修改 {package_names}（自动备份）。"
+            detail = f"这会修改 {package_names}（首次修改时生成 orig_bak）。"
         has_card_cloth = any(
             src.subcategory == "风物志·服装" and dst.subcategory == "风物志·服装"
             for src, dst in pairs)
@@ -1561,6 +1804,12 @@ class SwapTab(tk.Frame):
             detail += "\n本次只替换风物志头部，衣服/裤子/鞋子保持当前外观。"
         elif has_card_cloth and part_scope == "body":
             detail += "\n本次只替换风物志衣服（衣/裤/鞋），头部保持当前外观。"
+        if any(src.effect_label or dst.effect_label for src, dst in pairs):
+            detail += ("\n本次会同步处理卡牌动作特效"
+                       "（如冰晶莲华的 card649 莲花特效）。\n"
+                       "若该特效还依赖游戏内的“外观武技书”"
+                       "（例如金顶绵掌莲华武技），请先在游戏内启用武技；"
+                       "本工具只改客户端资源，不能代替角色技能激活。")
         notes = self._part_notes(pairs, self._gender_key(), part_scope)
         if notes:
             detail += "\n\n部件差异：\n" + "\n".join(f"  · {n}" for n in notes[:4])
@@ -1574,13 +1823,11 @@ class SwapTab(tk.Frame):
             return
 
         backup_holder: dict[str, list[str]] = {"names": []}
-        keep = self._backup_keep()
         self.status.start_progress(self._cancel)
 
         def work(progress):
             return swapper.apply_batch(
                 catalog, batch, progress=progress, backup=True,
-                backup_keep=keep,
                 on_backup=lambda p: backup_holder["names"].append(p.name))
 
         def done(result):
@@ -1592,8 +1839,19 @@ class SwapTab(tk.Frame):
                 entries = [(plan.original, plan.target, n, plan.replacements)
                            for plan, n in applied
                            if plan.original is not None and plan.target is not None]
-                self.history.add_batch(catalog.res_dir, entries,
-                                       backup=";".join(backup_holder["names"]))
+                entry_packages = []
+                for plan, _n in applied:
+                    if plan.original is None or plan.target is None:
+                        continue
+                    names = {p.name for p in plan.packages}
+                    for pkg, _dst, _src, _data in plan.additions:
+                        names.add(Path(pkg).name)
+                    entry_packages.append(sorted(names))
+                self.history.add_batch(
+                    catalog.res_dir, entries,
+                    backup=";".join(backup_holder["names"]),
+                    packages=[p.name for p in batch.packages],
+                    entry_packages=entry_packages)
                 done_keys = {(plan.original.key, plan.target.key)
                              for plan, _n in applied
                              if plan.original is not None and plan.target is not None}
@@ -1604,7 +1862,7 @@ class SwapTab(tk.Frame):
                     self._collapse_pending()
                 self._refresh_history()
                 self.action_info.configure(
-                    text=f"完成 {len(applied)} 项，共 {total} 个资源（一次备份）")
+                    text=f"完成 {len(applied)} 项，共 {total} 个资源")
             else:
                 self.action_info.configure(text="没有可替换的资源")
             messagebox.showinfo("替换完成",
@@ -1616,41 +1874,70 @@ class SwapTab(tk.Frame):
 
     # ------------------------------------------------------------- 还原
     def restore(self) -> None:
-        """打开还原备份窗口：可选原始备份或任意时间点快照。"""
+        """打开“恢复到最初状态”窗口：只处理 orig_bak，不再列滚动快照。"""
         res = self.res_var.get().strip()
         if not res:
             messagebox.showinfo("提示", "请先选择游戏 res 目录。", parent=self)
             return
-        package = Path(res) / OBJ_PACKAGE
-        if not backup_util.list_points(package):
+        groups = backup_util.restore_groups(Path(res))
+        if not groups:
             messagebox.showinfo(
-                "没有备份",
-                "未找到 obj_char.package 的备份。\n"
-                "第一次执行“应用修改”时会自动创建原始备份和时间戳快照。",
+                "没有原始备份",
+                "未找到任何资源包的原始备份。\n"
+                "第一次执行“应用修改”时会为被修改的包自动创建原始备份。",
                 parent=self)
             return
         if not self._require_game_closed():
             return
-        self._open_restore_window(package)
+        self._open_restore_window(groups)
 
-    def _backup_keep(self) -> int:
-        try:
-            keep = int(self.config.get("swap_backup_keep", backup_util.DEFAULT_KEEP))
-        except (TypeError, ValueError):
-            keep = backup_util.DEFAULT_KEEP
-        return max(1, keep)
+    @staticmethod
+    def _norm_dst(name: str) -> str:
+        return (name or "").replace("/", "\\").lower()
 
-    def _open_restore_window(self, package: Path) -> None:
+    def _records_for_packages(self, res_dir: Path,
+                              packages: list[Path]) -> list[SwapRecord]:
+        """返回当前有效记录中，目标条目位于这些包的记录。"""
+        wanted = {str(package).lower() for package in packages}
+        result: list[SwapRecord] = []
+        for rec in self.history.current_records(res_dir):
+            touched = False
+            for dst, _src in rec.replacements:
+                hit = find_asset_exact(res_dir, dst)
+                if hit is not None and str(Path(hit[0])).lower() in wanted:
+                    touched = True
+                    break
+            if not touched and rec.packages:
+                names = {name.lower() for name in rec.packages}
+                if names & {package.name.lower() for package in packages}:
+                    touched = True
+            if touched:
+                result.append(rec)
+        return result
+
+    def _dst_names_for_packages(self, res_dir: Path,
+                                packages: list[Path]) -> set[str]:
+        wanted = {str(package).lower() for package in packages}
+        names: set[str] = set()
+        for rec in self.history.current_records(res_dir):
+            for dst, _src in rec.replacements:
+                hit = find_asset_exact(res_dir, dst)
+                if hit is not None and str(Path(hit[0])).lower() in wanted:
+                    names.add(self._norm_dst(dst))
+        return names
+
+    def _open_restore_window(self, groups: list[backup_util.RestoreGroup]) -> None:
         c = self.theme.colors
         px = self.theme.px
+        res_dir = Path(self.res_var.get().strip())
         win = tk.Toplevel(self)
-        win.title("还原 obj_char.package")
+        win.title("恢复到最初状态")
         win.configure(bg=c["bg"])
         win.transient(self.winfo_toplevel())
-        win.minsize(px(820), px(420))
+        win.minsize(px(980), px(460))
         self.update_idletasks()
         root = self.winfo_toplevel()
-        width, height = px(940), px(500)
+        width, height = px(1040), px(540)
         x = root.winfo_rootx() + max(0, (root.winfo_width() - width) // 2)
         y = root.winfo_rooty() + max(0, (root.winfo_height() - height) // 2)
         win.geometry(f"{width}x{height}+{x}+{y}")
@@ -1659,210 +1946,273 @@ class SwapTab(tk.Frame):
                         highlightbackground=c["border"])
         card.pack(fill="both", expand=True, padx=px(14), pady=px(14))
         pad = tk.Frame(card, bg=c["surface"])
-        pad.pack(fill="both", expand=True, padx=px(12), pady=px(12))
+        pad.pack(fill="both", expand=True, padx=px(14), pady=px(12))
 
-        tk.Label(pad, text="选择要还原的备份：", bg=c["surface"], fg=c["ink"],
+        tk.Label(pad, text="恢复到最初状态", bg=c["surface"], fg=c["ink"],
                  font=self.theme.font_bold, anchor="w").pack(fill="x")
-        info = tk.Label(pad, text="", bg=c["surface"], fg=c["muted"],
-                        font=self.theme.font_small, anchor="w")
+        info = tk.Label(
+            pad, text="", bg=c["surface"], fg=c["muted"],
+            font=self.theme.font_small, anchor="w")
         info.pack(fill="x", pady=(px(4), px(8)))
 
         body = tk.Frame(pad, bg=c["surface"])
         body.pack(fill="both", expand=True)
-        columns = ("kind", "time", "size", "summary", "file")
-        tree = ttk.Treeview(body, columns=columns, show="headings", selectmode="browse")
-        for col, text, width_, anchor in (
-            ("kind", "类型", 80, "w"),
-            ("time", "时间", 140, "w"),
-            ("size", "大小", 80, "e"),
-            ("summary", "这一份备份对应的修改", 300, "w"),
-            ("file", "备份文件", 280, "w"),
+        columns = ("category", "packages", "status", "time", "size", "affected")
+        tree = ttk.Treeview(body, columns=columns, show="headings",
+                            selectmode="extended")
+        for col, text, width_ in (
+            ("category", "类别", 90),
+            ("packages", "资源包", 270),
+            ("status", "原始备份状态", 110),
+            ("time", "备份时间", 145),
+            ("size", "大小", 80),
+            ("affected", "会影响", 90),
         ):
-            # 只有“时间”列显示固定 19 字符的时间串，其余列按表头算宽度即可
             sample = "2012-07-31 06:56:35" if col == "time" else ""
-            tree.heading(col, text=text)
+            tree.heading(col, text=text, anchor="center")
             tree.column(col, width=fit_column_width(self.theme, width_, text, sample),
-                        anchor=anchor, stretch=(col == "summary"))
-        tree.tag_configure("original", foreground=c["accent"])
+                        anchor="center", stretch=False)
+        tree.tag_configure("stale", foreground=c["danger"])
+        tree.tag_configure("unknown", foreground=c["muted"])
         sb = ttk.Scrollbar(body, orient="vertical", command=tree.yview)
         tree.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         tree.pack(side="left", fill="both", expand=True)
 
-        ids: dict[str, backup_util.BackupPoint] = {}
-        history_by_backup: dict[str, list[SwapRecord]] = {}
-        for rec in self.history.records(package.parent):
-            if rec.backup:
-                history_by_backup.setdefault(rec.backup, []).append(rec)
+        ids: dict[str, backup_util.RestoreGroup] = {}
 
         def refresh() -> None:
+            previous = set(tree.selection())
             tree.delete(*tree.get_children())
             ids.clear()
-            all_points = backup_util.list_points(package)
-            orig = next((p for p in all_points if p.kind == "original"), None)
-            for point in all_points:
-                if point.kind == "original":
-                    summary = "最初状态（第一次修改前）"
-                else:
-                    recs = history_by_backup.get(point.path.name, [])
-                    if recs:
-                        summary = "、".join(
-                            f"{r.source_label}→{r.target_label}" for r in recs[:2])
-                        if len(recs) > 2:
-                            summary += f" 等 {len(recs)} 件"
-                    else:
-                        summary = "（无对应换装记录）"
+            for group in groups:
+                recs = self._records_for_packages(res_dir, group.packages)
                 iid = tree.insert("", "end", values=(
-                    point.label,
-                    point.time_text,
-                    human_size(point.size),
-                    summary,
-                    point.path.name,
+                    group.label,
+                    "、".join(package.name for package in group.packages),
+                    group.state_label,
+                    group.time_text,
+                    human_size(group.size),
+                    f"{len(recs)} 项" if recs else "-",
                 ))
-                ids[iid] = point
-                if point.kind == "original":
-                    tree.item(iid, tags=("original",))
-            snapshots = sum(1 for p in all_points if p.kind == "snapshot")
-            orig_text = f"原始备份：{orig.time_text}" if orig else "原始备份：尚未创建"
-            current = "当前包：存在" if package.is_file() else "当前包：不存在"
-            info.configure(text=f"{current}　·　{orig_text}　·　自动快照 {snapshots} 份")
-
-            newest = next((iid for iid, p in ids.items() if p.kind == "snapshot"), None)
-            if newest is None and ids:
-                newest = next(iter(ids))
-            if newest is not None:
-                tree.selection_set(newest)
-                tree.focus(newest)
+                ids[iid] = group
+                if group.state == "stale":
+                    tree.item(iid, tags=("stale",))
+                elif group.state == "unknown":
+                    tree.item(iid, tags=("unknown",))
+                if iid in previous:
+                    tree.selection_add(iid)
+            total_packages = sum(len(group.packages) for group in groups)
+            info.configure(
+                text=f"逻辑类别 {len(groups)} 个　·　资源包 {total_packages} 个"
+                     "　·　只显示原始备份（orig_bak）")
 
         refresh()
+        if tree.get_children() and not tree.selection():
+            first = tree.get_children()[0]
+            tree.selection_set(first)
+            tree.focus(first)
 
-        def do_restore() -> None:
-            sel = tree.selection()
-            if not sel:
-                messagebox.showinfo("提示", "请先选择要还原的备份。", parent=win)
+        def selected_groups() -> list[backup_util.RestoreGroup]:
+            return [ids[iid] for iid in tree.selection() if iid in ids]
+
+        def do_rebase(selected: list[backup_util.RestoreGroup] | None = None) -> None:
+            selected = selected or selected_groups()
+            if not selected:
+                messagebox.showinfo("提示", "请先选择要重建基线的类别。", parent=win)
                 return
-            point = ids.get(sel[0])
-            if point is None:
+            packages = [package for group in selected for package in group.packages]
+            listed = "\n".join(f"  · {package.name}" for package in packages[:8])
+            if not self._require_game_closed(parent=win):
                 return
-            if not point.path.is_file():
-                messagebox.showerror("备份不存在", f"文件已不存在：\n{point.path}", parent=win)
+            if not messagebox.askyesno(
+                    "重建原始基线",
+                    "将把当前资源包作为新的“最初状态”：\n"
+                    f"{listed}\n\n"
+                    "旧原始备份会被删除；当前已应用的换装记录会标记为"
+                    "“待重新应用”。\n"
+                    "如果当前外观仍然是换装后的状态，它会被当成新的初始外观。\n\n"
+                    "是否继续？", parent=win, icon="warning"):
+                return
+            for package in packages:
+                self._close_archive_package(package)
+            self.status.start_progress(self._cancel)
+
+            def work(progress):
+                for index, package in enumerate(packages, 1):
+                    progress.stage(f"正在重建基线：{package.name}")
+                    backup_util.rebase_original(package)
+                    progress(index, len(packages), package.name)
+                return packages
+
+            def done(result) -> None:
+                self.status.stop_progress("原始基线已重建")
+                self.history.mark_pending_for_packages(
+                    res_dir, [p.name for p in result],
+                    reason="游戏资源更新后重建基线")
+                self._refresh_history()
                 refresh()
+                messagebox.showinfo(
+                    "重建完成",
+                    f"已重建 {len(result)} 个原始基线。\n"
+                    "相关换装记录已标记为“待重新应用”。",
+                    parent=win)
+
+            self._task = BackgroundTask(
+                win, work, on_done=done, on_error=self._error,
+                on_progress=self.status.update_progress).start()
+
+        def do_restore(selected: list[backup_util.RestoreGroup] | None = None) -> None:
+            selected = selected or selected_groups()
+            if not selected:
+                messagebox.showinfo("提示", "请先选择要恢复的类别。", parent=win)
                 return
-            try:
-                if point.path.stat().st_size <= 0:
-                    messagebox.showerror("备份无效", "该备份文件为空，可能已损坏，已停止还原。",
-                                         parent=win)
-                    return
-            except OSError as exc:
-                messagebox.showerror("读取失败", str(exc), parent=win)
+            stale = [group.label for group in selected if group.state == "stale"]
+            if stale:
+                messagebox.showwarning(
+                    "原始备份已过期",
+                    "以下类别的原始备份来自旧游戏版本，不能直接恢复：\n"
+                    + "、".join(stale)
+                    + "\n\n请先选择“重建基线”，再重新换装。",
+                    parent=win)
                 return
             if not self._require_game_closed(parent=win):
                 return
-            extra = ("\n\n注意：将回到第一次使用本工具修改之前的状态。"
-                     if point.kind == "original" else "")
+            packages = [package for group in selected for package in group.packages]
+            records = self._records_for_packages(res_dir, packages)
+            dst_names = self._dst_names_for_packages(res_dir, packages)
+            affected = "\n".join(
+                f"  · {rec.source_label or rec.source_key} → "
+                f"{rec.target_label or rec.target_key}"
+                for rec in records[:8])
+            if len(records) > 8:
+                affected += f"\n  · …另有 {len(records) - 8} 项"
+            if not affected:
+                affected = "  （没有需要同步删除的换装记录）"
+            unknown = [group.label for group in selected
+                       if group.state == "unknown"]
+            warning = ""
+            if unknown:
+                warning = ("\n注意：以下类别的原始备份没有版本元数据，"
+                           "无法确认是否匹配当前客户端：\n  "
+                           + "、".join(unknown) + "\n")
             if not messagebox.askyesno(
-                    "确认还原",
-                    f"将使用：\n  {point.label}　{point.time_text}\n  {point.path.name}\n\n"
-                    f"覆盖当前的 obj_char.package。\n"
-                    f"还原前会自动把当前文件备份为一份新快照。{extra}\n\n是否继续？",
-                    parent=win):
+                    "确认恢复",
+                    f"将把以下类别恢复为最初状态：\n"
+                    + "\n".join(f"  · {group.label}："
+                                 + "、".join(p.name for p in group.packages)
+                                 for group in selected)
+                    + f"\n\n会撤销以下已替换外观：\n{affected}\n"
+                    + warning
+                    + "\n恢复前会把当前文件覆盖保存为 <包名>.restore_bak。\n"
+                    "这些换装记录会同步删除，其他类别不受影响。\n\n"
+                    "是否继续？", parent=win, icon="warning"):
                 return
-            try:
-                safety, known = self._restore_point(package, point)
-            except OSError as exc:
-                messagebox.showerror("还原失败", str(exc), parent=win)
-                return
-            win.destroy()
-            extra_line = f"\n已保存还原前状态：{safety.name}" if safety is not None else ""
-            note = "" if known else "\n该备份没有对应的换装记录，替换记录已清空。"
-            messagebox.showinfo(
-                "完成",
-                f"已还原 obj_char.package。\n来源：{point.path.name}{extra_line}\n\n"
-                f"“已替换记录”已同步更新。{note}",
-                parent=self)
+            for package in packages:
+                self._close_archive_package(package)
+            self.status.start_progress(self._cancel)
 
-        def apply_keep() -> None:
+            def work(progress):
+                safeties: list[Path] = []
+                for index, package in enumerate(packages, 1):
+                    progress.stage(f"正在恢复：{package.name}")
+                    safety = backup_util.create_safety(package)
+                    if safety is not None:
+                        safeties.append(safety)
+                    backup_util.restore_original(package)
+                    progress(index, len(packages), package.name)
+                return safeties
+
+            def done(result) -> None:
+                self.status.stop_progress(
+                    f"已恢复 {len(packages)} 个资源包")
+                clear_asset_index(res_dir)
+                dropped = self.history.drop_replacements(
+                    res_dir,
+                    lambda dst: self._norm_dst(dst) in dst_names,
+                    status="active")
+                self._refresh_history()
+                refresh()
+                extra = (f"\n已保存还原前安全快照："
+                         + "、".join(path.name for path in result)
+                         if result else "")
+                messagebox.showinfo(
+                    "恢复完成",
+                    f"已恢复 {len(packages)} 个资源包到最初状态。\n"
+                    f"同步删除/裁剪 {dropped} 个换装条目。{extra}",
+                    parent=win)
+
+            self._task = BackgroundTask(
+                win, work, on_done=done, on_error=self._error,
+                on_progress=self.status.update_progress).start()
+
+        def do_cleanup() -> None:
             try:
-                keep = max(1, min(20, int(keep_var.get())))
-            except (tk.TclError, ValueError):
-                messagebox.showerror("数值无效", "请输入 1～20 之间的整数。", parent=win)
-                return
-            keep_var.set(keep)
-            self.config.set("swap_backup_keep", keep)
-            self.config.save()
-            removed = backup_util.prune_snapshots(package, keep)
-            if removed:
-                messagebox.showinfo("已清理", f"已删除 {len(removed)} 份较早的快照。",
+                paths = list(res_dir.glob("*.bak_*"))
+            except OSError:
+                paths = []
+            total = 0
+            for path in paths:
+                try:
+                    total += path.stat().st_size
+                except OSError:
+                    continue
+            if not paths:
+                messagebox.showinfo("清理旧版快照", "没有旧版快照文件。",
                                     parent=win)
-            refresh()
+                return
+            if not messagebox.askyesno(
+                    "清理旧版快照",
+                    f"将删除 {len(paths)} 份旧版滚动快照，"
+                    f"约 {human_size(total)}。\n"
+                    "原始备份 orig_bak 和 restore_bak 不会被删除。\n\n"
+                    "是否继续？", parent=win, icon="warning"):
+                return
+            removed, freed = backup_util.cleanup_old_snapshots(res_dir)
+            messagebox.showinfo(
+                "清理完成",
+                f"已删除 {removed} 份旧版快照，释放 {human_size(freed)}。",
+                parent=win)
+
+        def select_all() -> None:
+            tree.selection_set(tree.get_children())
 
         def open_folder() -> None:
+            packages = [package for group in groups for package in group.packages]
+            if not packages:
+                return
             try:
-                os.startfile(str(package.parent))  # type: ignore[attr-defined]
+                os.startfile(str(packages[0].parent))  # type: ignore[attr-defined]
             except (OSError, AttributeError) as exc:
                 messagebox.showerror("打开失败", str(exc), parent=win)
 
         footer = tk.Frame(pad, bg=c["surface"])
         footer.pack(fill="x", pady=(px(10), 0))
-        tk.Label(footer, text="自动快照保留最近", bg=c["surface"], fg=c["muted"],
-                 font=self.theme.font_small).pack(side="left")
-        keep_var = tk.IntVar(value=self._backup_keep())
-        ttk.Spinbox(footer, from_=1, to=20, width=4,
-                    textvariable=keep_var).pack(side="left", padx=px(4))
-        tk.Label(footer, text="份", bg=c["surface"], fg=c["muted"],
-                 font=self.theme.font_small).pack(side="left")
-        RoundButton(footer, self.theme, "应用", variant="ghost",
-                    command=apply_keep).pack(side="left", padx=(px(2), 0))
+        gap = px(8)
+        RoundButton(footer, self.theme, "全选", variant="ghost",
+                    command=select_all).pack(side="left")
+        RoundButton(footer, self.theme, "重建基线", variant="ghost",
+                    command=do_rebase).pack(side="left", padx=(gap, 0))
+        RoundButton(footer, self.theme, "清理旧版快照", variant="ghost",
+                    command=do_cleanup).pack(side="left", padx=(gap, 0))
         RoundButton(footer, self.theme, "打开备份目录", variant="ghost",
-                    command=open_folder).pack(side="left", padx=(px(12), 0))
-        RoundButton(footer, self.theme, "还原选中", variant="primary",
-                    command=do_restore).pack(side="right", padx=(0, px(8)))
+                    command=open_folder).pack(side="left", padx=(gap, 0))
         RoundButton(footer, self.theme, "关闭",
                     command=win.destroy).pack(side="right")
+        RoundButton(footer, self.theme, "恢复选中", variant="primary",
+                    command=do_restore).pack(side="right", padx=(gap, 0))
+        RoundButton(footer, self.theme, "全部恢复", variant="primary",
+                    command=lambda: do_restore(list(groups))).pack(
+                        side="right", padx=(gap, 0))
 
-        tk.Label(pad, text="提示：所有备份都是完整文件；还原前会再备份当前状态，"
-                           "因此还原操作本身也可以撤销。",
-                 bg=c["surface"], fg=c["muted"], font=self.theme.font_small,
-                 anchor="w").pack(fill="x", pady=(px(8), 0))
-        tree.bind("<Double-1>", lambda _e: do_restore())
+        tk.Label(
+            pad,
+            text="提示：只显示原始备份；恢复会覆盖整包并按包同步换装记录。"
+                 "还原前会覆盖保存 <包名>.restore_bak，用于撤销最近一次还原。",
+            bg=c["surface"], fg=c["muted"], font=self.theme.font_small,
+            anchor="w").pack(fill="x", pady=(px(8), 0))
+        win.bind("<Escape>", lambda _e: win.destroy())
         win.focus_set()
-
-    def _close_archive_package(self, package: Path) -> None:
-        """资源包页若正打开着该文件，先关闭 mmap，避免覆盖失败。"""
-        arch = getattr(self.app, "archive", None)
-        if arch is None or getattr(arch, "pkg", None) is None:
-            return
-        try:
-            if arch.pkg.path.resolve() == package.resolve():
-                arch.close_package()
-        except OSError:
-            pass
-
-    def _restore_point(self, package: Path,
-                       point: backup_util.BackupPoint) -> tuple[Path | None, bool]:
-        """把指定备份复制回 obj_char.package，并同步换装记录。
-
-        返回 (还原前保存的快照, 记录是否与备份匹配)。
-        """
-        self._close_archive_package(package)
-
-        # 先保存当前状态，保证“还原”本身也能撤销
-        safety = backup_util.create_snapshot(package)
-        shutil.copy2(point.path, package)
-
-        res_dir = package.parent
-        known = True
-        if point.kind == "original":
-            self.history.clear(res_dir)
-        else:
-            known = self.history.remove_by_backup(res_dir, point.path.name)
-            if not known:
-                # 不是本工具记录的备份，无法判断当前状态，清空以免显示错误
-                self.history.clear(res_dir)
-
-        backup_util.prune_snapshots(package, self._backup_keep(), protect=safety)
-        self._refresh_history()
-        return safety, known
 
     def run_game(self) -> None:
         res = self.res_var.get().strip()

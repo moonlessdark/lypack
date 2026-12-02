@@ -1,25 +1,37 @@
-"""obj_char.package 备份管理。
+"""资源包备份管理。
 
-备份策略（两级）：
+备份策略：
 
 1. **原始备份**：``obj_char.package.orig_bak``
-   只在第一次修改前创建一次，之后永不覆盖，用于彻底还原到最初状态。
-2. **滚动快照**：``obj_char.package.bak_YYYYMMDD_HHMMSS_ffffff``
-   每次修改 / 还原前创建，只保留最近 N 份（默认 5 份），更早的自动清理。
+   第一次修改前创建，作为“最初状态”的整包基线。
+2. **还原前安全快照**：``obj_char.package.restore_bak``
+   每次还原前覆盖保存一份，用于撤销最近一次还原，不累积。
 
-所有备份都是完整文件快照，不是增量；恢复时直接复制覆盖，不会消耗备份点。
+旧版本的滚动快照 ``*.bak_时间戳`` 仍保留读取/清理函数，但新逻辑不再生成。
 """
 
 from __future__ import annotations
 
+import os
 import shutil
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from . import backupmeta
+
 ORIGINAL_SUFFIX = ".orig_bak"
 SNAPSHOT_MARK = ".bak_"
+SAFETY_SUFFIX = ".restore_bak"
 DEFAULT_KEEP = 5
+
+# 逻辑类别 -> 物理包。obj_other / obj_npc 都算坐骑。
+RESTORE_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("服装男", ("obj_char_b.package",)),
+    ("服装女", ("obj_char_g.package",)),
+    ("武器", ("obj_weapon.package",)),
+    ("坐骑", ("obj_other.package", "obj_npc.package")),
+)
 
 
 @dataclass
@@ -40,8 +52,62 @@ class BackupPoint:
         return self.time.strftime("%Y-%m-%d %H:%M:%S")
 
 
+@dataclass
+class RestoreGroup:
+    """还原窗口的一行：一个逻辑类别，可包含多个物理包。"""
+
+    label: str
+    packages: list[Path]
+
+    @property
+    def size(self) -> int:
+        total = 0
+        for package in self.packages:
+            try:
+                total += original_path(package).stat().st_size
+            except OSError:
+                continue
+        return total
+
+    @property
+    def time_text(self) -> str:
+        moments = []
+        for package in self.packages:
+            try:
+                moments.append(original_path(package).stat().st_mtime)
+            except OSError:
+                continue
+        if not moments:
+            return "-"
+        return datetime.fromtimestamp(max(moments)).strftime("%Y-%m-%d %H:%M:%S")
+
+    @property
+    def state(self) -> str:
+        states = [backupmeta.state(package) for package in self.packages]
+        if any(value == "stale" for value in states):
+            return "stale"
+        if any(value == "unknown" for value in states):
+            return "unknown"
+        if any(value == "none" for value in states):
+            return "none"
+        return "ok"
+
+    @property
+    def state_label(self) -> str:
+        return {
+            "stale": "已过期",
+            "unknown": "版本未知",
+            "none": "无原始备份",
+            "ok": "有效",
+        }.get(self.state, "未知")
+
+
 def original_path(package: Path) -> Path:
     return package.with_name(package.name + ORIGINAL_SUFFIX)
+
+
+def safety_path(package: Path) -> Path:
+    return package.with_name(package.name + SAFETY_SUFFIX)
 
 
 def snapshot_paths(package: Path) -> list[Path]:
@@ -58,6 +124,137 @@ def list_points(package: Path) -> list[BackupPoint]:
     for path in reversed(snapshot_paths(package)):
         points.append(_point(path, "snapshot"))
     return points
+
+
+def packages_with_backups(res_dir: str | Path) -> list[Path]:
+    """返回 ``res`` 下存在备份的资源包，最近有备份的排在前面。
+
+    真实客户端的换装条目分布在 ``obj_char_b`` / ``obj_char_g`` /
+    ``obj_weapon`` / ``obj_npc`` 等多个包里，备份也分别生成在各自的包旁边；
+    还原窗口不能只看 ``obj_char.package``。
+    """
+    res_dir = Path(res_dir)
+    try:
+        candidates = list(res_dir.glob("*.package"))
+    except OSError:
+        return []
+    found: list[tuple[float, Path]] = []
+    for package in candidates:
+        points = list_points(package)
+        if not points:
+            continue
+        newest = max(point.time.timestamp() for point in points)
+        found.append((newest, package))
+    found.sort(key=lambda item: item[0], reverse=True)
+    return [package for _stamp, package in found]
+
+
+def restore_groups(res_dir: str | Path) -> list[RestoreGroup]:
+    """返回还原窗口的逻辑类别；只包含当前存在 ``orig_bak`` 的包。"""
+    res_dir = Path(res_dir)
+    groups: list[RestoreGroup] = []
+    known: set[str] = set()
+    for label, names in RESTORE_GROUPS:
+        packages = [res_dir / name for name in names
+                    if (res_dir / name).is_file()
+                    and original_path(res_dir / name).is_file()]
+        known.update(name.lower() for name in names)
+        if packages:
+            groups.append(RestoreGroup(label, packages))
+
+    # 兼容旧客户端 / 历史遗留包；不要静默隐藏，否则用户无法恢复。
+    try:
+        candidates = sorted(res_dir.glob("*.package"))
+    except OSError:
+        candidates = []
+    others = [package for package in candidates
+              if package.name.lower() not in known
+              and original_path(package).is_file()]
+    if others:
+        groups.append(RestoreGroup("其他", others))
+    return groups
+
+
+def create_safety(package: Path) -> Path | None:
+    """保存一份固定的还原前安全快照，覆盖旧文件。"""
+    if not package.is_file():
+        return None
+    safety = safety_path(package)
+    tmp = safety.with_name(safety.name + ".tmp")
+    try:
+        shutil.copy2(package, tmp)
+        os.replace(tmp, safety)
+        return safety
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+
+
+def restore_original(package: Path) -> Path:
+    """用 ``orig_bak`` 原子覆盖当前包，返回原始备份路径。"""
+    original = original_path(package)
+    if not original.is_file():
+        raise FileNotFoundError(f"缺少原始备份：{original}")
+    tmp = package.with_name(package.name + ".restore.tmp")
+    try:
+        shutil.copy2(original, tmp)
+        os.replace(tmp, package)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    backupmeta.record_written(package)
+    return original
+
+
+def rebase_original(package: Path) -> Path:
+    """把当前包设为新的原始基线；旧 ``orig_bak`` 被原子替换。
+
+    调用方必须先确认当前包已经是官方状态；如果当前仍是换装后的外观，
+    这里会把它当成新的“最初状态”。
+    """
+    if not package.is_file():
+        raise FileNotFoundError(f"资源包不存在：{package}")
+    original = original_path(package)
+    tmp = package.with_name(package.name + ".orig_bak.tmp")
+    try:
+        shutil.copy2(package, tmp)
+        os.replace(tmp, original)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    try:
+        safety_path(package).unlink(missing_ok=True)
+    except OSError:
+        pass
+    backupmeta.record_rebase(package)
+    return original
+
+
+def cleanup_old_snapshots(res_dir: str | Path) -> tuple[int, int]:
+    """删除旧版本留下的 ``*.bak_时间戳``，返回 (文件数, 字节数)。"""
+    res_dir = Path(res_dir)
+    count = 0
+    total = 0
+    try:
+        paths = list(res_dir.glob("*.bak_*"))
+    except OSError:
+        return 0, 0
+    for path in paths:
+        try:
+            size = path.stat().st_size
+            path.unlink()
+            count += 1
+            total += size
+        except OSError:
+            continue
+    return count, total
 
 
 def _point(path: Path, kind: str) -> BackupPoint:
@@ -87,7 +284,16 @@ def ensure_original(package: Path) -> Path | None:
     orig = original_path(package)
     if orig.is_file() or not package.is_file():
         return None
-    shutil.copy2(package, orig)
+    tmp = orig.with_name(orig.name + ".tmp")
+    try:
+        shutil.copy2(package, tmp)
+        os.replace(tmp, orig)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    backupmeta.record_baseline(package)
     return orig
 
 

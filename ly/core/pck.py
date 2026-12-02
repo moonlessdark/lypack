@@ -62,6 +62,20 @@ class PckError(Exception):
     """资源包格式或读写错误。"""
 
 
+def decompress_entry(blob: bytes, name: str = "") -> bytes:
+    """解压一个条目。少数包使用裸 deflate，做一次兜底。"""
+    if not blob:
+        return b""
+    try:
+        return zlib.decompress(blob)
+    except zlib.error:
+        try:
+            return zlib.decompress(blob, -15)
+        except zlib.error as exc:
+            label = f"：{name}" if name else ""
+            raise PckError(f"解压失败{label} ({exc})") from exc
+
+
 # --------------------------------------------------------------------------- #
 # 索引解密（调用客户端自带的 fxpackage.dll）
 # --------------------------------------------------------------------------- #
@@ -372,17 +386,24 @@ class PckPackage:
         return bytes(self._mm[start:end])
 
     def read_entry(self, entry: PckEntry) -> bytes:
-        blob = self.read_raw(entry)
-        if not blob:
+        return decompress_entry(self.read_raw(entry), entry.name)
+
+    @staticmethod
+    def read_entry_at(path: str | os.PathLike, offset: int,
+                      packed_size: int) -> bytes:
+        """按索引里的偏移直接读取一个条目，不解析整包索引。
+
+        ``PackageIndex`` 缓存了每个条目的 ``offset`` / ``packed_size``，
+        预览图标或读取换装源文件时不必为了一个条目重新打开并解析几 GB 的包。
+        """
+        if packed_size <= 0:
             return b""
-        try:
-            return zlib.decompress(blob)
-        except zlib.error:
-            # 少数包可能使用裸 deflate，做一次兜底
-            try:
-                return zlib.decompress(blob, -15)
-            except zlib.error as exc:
-                raise PckError(f"解压失败：{entry.name} ({exc})") from exc
+        with open(path, "rb") as fh:
+            fh.seek(offset)
+            blob = fh.read(packed_size)
+        if len(blob) != packed_size:
+            raise PckError("条目数据被截断")
+        return decompress_entry(blob, "")
 
     def read_by_name(self, name: str) -> bytes:
         for e in self.entries:
@@ -513,6 +534,19 @@ class WriteEntry:
         return self.data or b""
 
 
+def _write_zero_padding(fh, size: int) -> None:
+    """在文件当前位置写入 ``size`` 个 0。
+
+    头部可能有几 MB 到几十 MB，按 1 MB 分块写，避免为索引预留空间时
+    一次性分配过大的 bytes。
+    """
+    chunk = b"\x00" * (1024 * 1024)
+    while size > 0:
+        n = min(size, len(chunk))
+        fh.write(chunk if n == len(chunk) else chunk[:n])
+        size -= n
+
+
 def write_package(
     dest: str | os.PathLike,
     entries: Sequence[WriteEntry],
@@ -522,13 +556,14 @@ def write_package(
     tail: int = 0,
     level: int = 6,
     progress: Callable[[int, int, str], None] | None = None,
+    stage: Callable[[str], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     before_replace: Callable[[], None] | None = None,
 ) -> int:
     """写入 PCK0 资源包，返回文件字节数。
 
-    压缩数据先写入同目录临时文件，最后拼接头信息并原子替换。
-    逐条目处理，避免把整个包同时放进内存。
+    在目标同目录临时文件里预留索引区，压缩数据直接顺序写入，最后回填
+    索引并原子替换。逐条目处理，避免把整个包同时放进内存。
 
     ``name_field`` 是格式版本（旧接口沿用该名字）；``reserved_field`` 只作
     兼容保留，写出时固定为 flags=0 / key=0 —— 本工具写回的是明文索引，
@@ -545,17 +580,27 @@ def write_package(
     total = len(entries)
 
     tmp = dest.with_name(dest.name + ".tmp")
-    tmp_data = dest.with_name(dest.name + ".tmpdata")
     try:
         headers = []
         offset = header_size
-        with open(tmp_data, "wb") as dt:
+        # 单遍写：先在目标文件里预留固定长度的索引区，压缩数据直接跟在
+        # 后面写；全部写完再 seek 回开头回填索引。旧实现先写 .tmpdata
+        # 再整份复制到 .tmp，大包会多出一整趟读 + 写。
+        with open(tmp, "wb") as fh:
+            _write_zero_padding(fh, header_size)
             for i, (ent, nb) in enumerate(zip(entries, names)):
                 if should_cancel and should_cancel():
                     raise PckError("已取消")
+                if progress:
+                    # 读取 / 压缩期间进度值只能停在上一条，先把当前文件告诉用户。
+                    if i == 0 and stage:
+                        # 第一条还没有任何已完成进度，用流动进度避免长时间停在 0%。
+                        stage(f"正在压缩：{_decode(nb)}")
+                    else:
+                        progress(i, total, f"正在压缩：{_decode(nb)}")
                 payload = ent.read()
                 blob = zlib.compress(payload, level)
-                dt.write(blob)
+                fh.write(blob)
                 time_raw = ent.time_raw or DEFAULT_TIME
                 if len(time_raw) != 9:
                     time_raw = DEFAULT_TIME
@@ -565,7 +610,11 @@ def write_package(
                     progress(i + 1, total, _decode(nb))
                 del blob, payload
 
-        with open(tmp, "wb") as fh:
+            # 回填索引是纯内存 + 头部写入，很快；仍然给一个 stage，
+            # 让界面从逐文件进度切到“收尾”状态。
+            if stage:
+                stage("正在写入索引…")
+            fh.seek(0)
             fh.write(MAGIC)
             fh.write(struct.pack("<H", version))
             payload = struct.pack("<HHII", 0, 0, total, header_size)
@@ -580,23 +629,15 @@ def write_package(
                 fh.write(nb)
                 fh.write(b"\x00")
 
-        with open(tmp_data, "rb") as dt, open(tmp, "ab") as fh:
-            while True:
-                chunk = dt.read(1024 * 1024)
-                if not chunk:
-                    break
-                fh.write(chunk)
-
         if before_replace:
             before_replace()
         os.replace(tmp, dest)
         return dest.stat().st_size
     finally:
-        for p in (tmp, tmp_data):
-            try:
-                p.unlink(missing_ok=True)
-            except OSError:
-                pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def rewrite_package(
@@ -607,6 +648,7 @@ def rewrite_package(
     remove_names: Iterable[str] | None = None,
     level: int = 6,
     progress: Callable[[int, int, str], None] | None = None,
+    stage: Callable[[str], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     before_replace: Callable[[], None] | None = None,
 ) -> int:
@@ -634,14 +676,22 @@ def rewrite_package(
     total = len(kept) + len(addition_rows)
 
     tmp = dest.with_name(dest.name + ".tmp")
-    tmp_data = dest.with_name(dest.name + ".tmpdata")
     try:
         headers = []
         offset = data_start
-        with open(tmp_data, "wb") as dt:
+        # 只有被替换 / 新增的条目需要压缩，未命中的条目把原 zlib 流直接
+        # 搬过去；索引区先预留，数据直接顺序写入，最后回填索引。这样 3 GB
+        # 模型包不必先写一份 .tmpdata 再复制一份到 .tmp。
+        with open(tmp, "wb") as fh:
+            _write_zero_padding(fh, data_start)
             for done, entry in enumerate(kept, 1):
                 if should_cancel and should_cancel():
                     raise PckError("已取消")
+                if progress:
+                    if done == 1 and stage:
+                        stage(f"正在写入：{entry.name}")
+                    else:
+                        progress(done - 1, total, f"正在写入：{entry.name}")
                 payload = replacements.get(entry.index)
                 if payload is None:
                     blob = pkg.read_raw(entry)
@@ -649,7 +699,7 @@ def rewrite_package(
                 else:
                     blob = zlib.compress(payload, level)
                     usize = len(payload)
-                dt.write(blob)
+                fh.write(blob)
                 time_raw = entry.time_raw if len(entry.time_raw) == 9 else DEFAULT_TIME
                 headers.append((offset, entry.raw_name, usize, len(blob), time_raw))
                 offset += len(blob)
@@ -660,9 +710,11 @@ def rewrite_package(
             for addition, raw_name in addition_rows:
                 if should_cancel and should_cancel():
                     raise PckError("已取消")
+                if progress:
+                    progress(len(headers), total, f"正在追加：{_decode(raw_name)}")
                 payload = addition.read()
                 blob = zlib.compress(payload, level)
-                dt.write(blob)
+                fh.write(blob)
                 time_raw = (addition.time_raw
                             if addition.time_raw and len(addition.time_raw) == 9
                             else DEFAULT_TIME)
@@ -672,7 +724,9 @@ def rewrite_package(
                     progress(len(headers), total, _decode(raw_name))
                 del blob
 
-        with open(tmp, "wb") as fh:
+            if stage:
+                stage("正在写入索引…")
+            fh.seek(0)
             fh.write(MAGIC)
             fh.write(struct.pack("<H", version))
             payload = struct.pack("<HHII", 0, 0, total, data_start)
@@ -689,23 +743,15 @@ def rewrite_package(
                 fh.write(raw_name)
                 fh.write(b"\x00")
 
-        with open(tmp_data, "rb") as dt, open(tmp, "ab") as fh:
-            while True:
-                chunk = dt.read(4 * 1024 * 1024)
-                if not chunk:
-                    break
-                fh.write(chunk)
-
         if before_replace:
             before_replace()
         os.replace(tmp, dest)
         return dest.stat().st_size
     finally:
-        for path in (tmp, tmp_data):
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 # --------------------------------------------------------------------------- #
@@ -736,6 +782,7 @@ def extract_all(
     out_dir: str | os.PathLike,
     *,
     progress: Callable[[int, int, str], None] | None = None,
+    stage: Callable[[str], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     keep_backup: bool = True,
 ) -> list[Path]:
@@ -751,6 +798,12 @@ def extract_all(
             raise PckError("已取消")
         target = root / sanitize_relpath(entry.name)
         target.parent.mkdir(parents=True, exist_ok=True)
+        if progress:
+            if i == 0 and stage:
+                # 第一条没有已完成进度，用流动进度避免长时间停在 0%。
+                stage(f"正在解压：{entry.name}")
+            else:
+                progress(i, total, f"正在解压：{entry.name}")
         data = pkg.read_entry(entry)
         with open(target, "wb") as fh:
             fh.write(data)
@@ -760,6 +813,10 @@ def extract_all(
             progress(i + 1, total, entry.name)
 
     if keep_backup:
+        # 写 配置.LYS 和复制整个原包（真实客户端可达数 GB）没有细粒度进度，
+        # 切换成流动进度，避免进度条停在 100%。
+        if stage:
+            stage("正在写入配置并备份原包…")
         write_ly_config(root, timestamps)
         try:
             import shutil

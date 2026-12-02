@@ -15,10 +15,18 @@
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 from pathlib import Path
 
+from .cache import (
+    INDEX_CACHE_SCHEMA,
+    cache_dir,
+    cache_key,
+    read_object,
+    write_object,
+)
 from .pck import PckPackage
 
 _MODEL_EXTENSIONS = (".xmod",)
@@ -77,47 +85,129 @@ def _dir_signature(res_dir: Path):
     return tuple(sorted(rows))
 
 
+def _package_stat(pkg_path: Path) -> tuple[int, int] | None:
+    try:
+        stat = pkg_path.stat()
+    except OSError:
+        return None
+    return stat.st_size, stat.st_mtime_ns
+
+
+def _package_cache_key(pkg_path: Path) -> str:
+    full = os.path.normcase(os.path.abspath(str(pkg_path)))
+    return cache_key("index:" + full)
+
+
+def _load_package_rows(pkg_path: Path) -> list[tuple] | None:
+    stat = _package_stat(pkg_path)
+    if stat is None:
+        return None
+    payload = read_object("index", _package_cache_key(pkg_path),
+                          INDEX_CACHE_SCHEMA)
+    if not isinstance(payload, dict):
+        return None
+    cached_path = payload.get("path") or ""
+    try:
+        same_path = (os.path.normcase(os.path.abspath(cached_path))
+                     == os.path.normcase(os.path.abspath(str(pkg_path))))
+    except (OSError, ValueError):
+        same_path = False
+    if (not same_path
+            or payload.get("size") != stat[0]
+            or payload.get("mtime_ns") != stat[1]):
+        return None
+    rows = payload.get("rows")
+    return rows if isinstance(rows, list) else None
+
+
+def _save_package_rows(pkg_path: Path,
+                       stat: tuple[int, int],
+                       rows: list[tuple]) -> None:
+    write_object("index", _package_cache_key(pkg_path), INDEX_CACHE_SCHEMA, {
+        "path": str(pkg_path),
+        "size": stat[0],
+        "mtime_ns": stat[1],
+        "rows": rows,
+    })
+
+
+def _read_package_rows(pkg_path: Path, stat: tuple[int, int]) -> list[tuple]:
+    """优先读单包索引缓存；没有或已失效时打开包并重建。"""
+    cached = _load_package_rows(pkg_path)
+    if cached is not None:
+        return cached
+    rows: list[tuple] = []
+    with PckPackage.open(pkg_path) as pkg:
+        for entry in pkg.entries:
+            rel = norm_rel(entry.name)
+            rows.append((
+                rel,
+                entry.name,
+                entry.index,
+                entry.offset,
+                entry.packed_size,
+                rel.endswith(_MODEL_EXTENSIONS),
+            ))
+    _save_package_rows(pkg_path, stat, rows)
+    return rows
+
+
 class PackageIndex:
-    """``res`` 目录内所有资源包的一次性路径索引。"""
+    """``res`` 目录内所有资源包的一次性路径索引。
+
+    ``names`` 的值是 ``(包路径, 条目号, 数据偏移, 压缩后大小)``，前两项保持
+    旧接口兼容；后两项让 :func:`read_asset` 可以直接 seek 读取单个条目，
+    不必重新解析整个包的索引。
+    """
 
     def __init__(self, res_dir: Path) -> None:
         self.res_dir = res_dir
-        self.names: dict[str, tuple[str, int]] = {}
+        self.names: dict[str, tuple[str, int, int, int]] = {}
         self.stems: dict[str, list[str]] = {}
         self.signature = None
         self.loaded = False
         self._last_check = 0.0
+        self._lock = threading.RLock()
+
+    def _merge(self, pkg_path: Path, rows: list[tuple],
+               names: dict[str, tuple[str, int, int, int]],
+               stems: dict[str, list[str]]) -> None:
+        pkg_text = str(pkg_path)
+        for rel, name, index, offset, packed_size, is_model in rows:
+            # 同名条目以目录顺序中第一个包为准
+            names.setdefault(rel, (pkg_text, index, offset, packed_size))
+            if is_model:
+                stems.setdefault(stem_of(rel), []).append(name)
 
     def ensure(self) -> None:
         # 目录签名要 stat 全部包；解析 2 万件装备时不能每次查找都扫一遍磁盘。
         # 1 秒内复用上一次结果，写包后由调用方 clear_asset_index 或等待超时。
-        now = time.monotonic()
-        if self.loaded and now - self._last_check < 1.0:
-            return
-        self._last_check = now
-        signature = _dir_signature(self.res_dir)
-        if self.loaded and signature == self.signature:
-            return
-        names: dict[str, tuple[str, int]] = {}
-        stems: dict[str, list[str]] = {}
-        for pkg_path in self.res_dir.glob("*.package"):
-            try:
-                with PckPackage.open(pkg_path) as pkg:
-                    for entry in pkg.entries:
-                        rel = norm_rel(entry.name)
-                        # 同名条目以目录顺序中第一个包为准
-                        names.setdefault(rel, (str(pkg_path), entry.index))
-                        if rel.endswith(_MODEL_EXTENSIONS):
-                            stems.setdefault(stem_of(rel), []).append(entry.name)
-            except Exception:
-                # 单个包损坏不应拖垮整个预览 / 换装流程
-                continue
-        self.names = names
-        self.stems = stems
-        self.signature = signature
-        self.loaded = True
+        with self._lock:
+            now = time.monotonic()
+            if self.loaded and now - self._last_check < 1.0:
+                return
+            self._last_check = now
+            signature = _dir_signature(self.res_dir)
+            if self.loaded and signature == self.signature:
+                return
+            names: dict[str, tuple[str, int, int, int]] = {}
+            stems: dict[str, list[str]] = {}
+            for pkg_path in self.res_dir.glob("*.package"):
+                stat = _package_stat(pkg_path)
+                if stat is None:
+                    continue
+                try:
+                    rows = _read_package_rows(pkg_path, stat)
+                    self._merge(pkg_path, rows, names, stems)
+                except Exception:
+                    # 单个包损坏不应拖垮整个预览 / 换装流程
+                    continue
+            self.names = names
+            self.stems = stems
+            self.signature = signature
+            self.loaded = True
 
-    def find_exact(self, rel: str) -> tuple[str, int] | None:
+    def find_exact(self, rel: str) -> tuple[str, int, int, int] | None:
         self.ensure()
         return self.names.get(norm_rel(rel))
 
@@ -149,8 +239,11 @@ def clear_asset_index(res_dir: str | Path | None = None) -> None:
         _INDEX_CACHE.pop(key, None)
 
 
-def find_asset_exact(res_dir: Path, rel: str) -> tuple[str, int] | None:
-    """只在包索引里做精确匹配，不做文件名兜底。"""
+def find_asset_exact(res_dir: Path, rel: str) -> tuple[str, int, int, int] | None:
+    """只在包索引里做精确匹配，不做文件名兜底。
+
+    返回 ``(包路径, 条目号, 数据偏移, 压缩后大小)``；前两项保持旧接口。
+    """
     try:
         with _INDEX_LOCK:
             return index_for(res_dir).find_exact(rel)
@@ -169,16 +262,18 @@ def _direct_path(res_dir: Path, rel: str) -> Path:
 def asset_exists(res_dir: Path, rel: str) -> bool:
     if not rel:
         return False
-    direct = _direct_path(res_dir, rel)
-    if direct.is_file():
+    # 先查内存索引：绝大多数模型 / 图标都在包内，先命中就不用为每个字段
+    # 做一次 ``is_file()``。真实客户端上这一步能省掉几万次磁盘元数据查询。
+    if find_asset_exact(res_dir, rel) is not None:
         return True
-    return find_asset_exact(res_dir, rel) is not None
+    return _direct_path(res_dir, rel).is_file()
 
 
 def read_asset(res_dir: Path, rel: str) -> bytes | None:
     if not rel:
         return None
     res_dir = Path(res_dir)
+    # 磁盘上的散文件仍然优先，保留“解包后覆盖”的工作流。
     direct = _direct_path(res_dir, rel)
     if direct.is_file():
         try:
@@ -188,13 +283,17 @@ def read_asset(res_dir: Path, rel: str) -> bytes | None:
     hit = find_asset_exact(res_dir, rel)
     if hit is None:
         return None
-    pkg_path, entry_index = hit
+    pkg_path, entry_index, offset, packed_size = hit
     try:
-        with PckPackage.open(pkg_path) as pkg:
-            if 0 <= entry_index < len(pkg.entries):
-                return pkg.read_entry(pkg.entries[entry_index])
+        return PckPackage.read_entry_at(pkg_path, offset, packed_size)
     except Exception:
-        return None
+        # 索引缓存与磁盘短暂不同步时，退回完整解析一次，避免预览直接失败。
+        try:
+            with PckPackage.open(pkg_path) as pkg:
+                if 0 <= entry_index < len(pkg.entries):
+                    return pkg.read_entry(pkg.entries[entry_index])
+        except Exception:
+            return None
     return None
 
 
@@ -203,6 +302,30 @@ def _normalize_asset_path(value: str) -> str:
     if path.lower().startswith("res\\"):
         path = path[4:]
     return path
+
+
+_COMPOSITE_MODEL_RE = re.compile(r"^\s*Model\s*=\s*(.+?)\s*$", re.I | re.M)
+
+
+def _resolve_composite_model(res_dir: Path, raw: str, kind: str,
+                             depth: int) -> str:
+    """风物志腰饰等挂件使用 ``...\\composite`` 作为模型入口。
+
+    真实客户端在模型目录里放一个 ``composite.ini``，真正加载的 ``.xmod``
+    写在 ``[COMPOSITE] Model=``。这里读取该字段后再按普通模型路径解析。
+    """
+    if depth >= 2:
+        return ""
+    rel = "res\\" + raw.replace("/", "\\") + ".ini"
+    data = read_asset(Path(res_dir), rel)
+    if not data:
+        return ""
+    match = _COMPOSITE_MODEL_RE.search(decode_text(data))
+    if not match:
+        return ""
+    model = match.group(1).strip().strip('"')
+    return (resolve_model_path(res_dir, model, kind, _depth=depth + 1)
+            if model else "")
 
 
 def resolve_asset_path(res_dir: Path, value: str) -> str:
@@ -234,13 +357,16 @@ def _hit_rank(path: str, kind: str) -> tuple[int, int, str]:
     return (preferred, len(rel), rel.lower())
 
 
-def resolve_model_path(res_dir: Path, value: str, kind: str = "") -> str:
+def resolve_model_path(res_dir: Path, value: str, kind: str = "",
+                       *, _depth: int = 0) -> str:
     """把 ini 里的模型字段解析成真实包内 ``.xmod`` 路径。
 
-    支持三种真实数据形态：
+    支持四种真实数据形态：
     - 完整路径：``obj\\char\\b_x\\b_x`` / ``obj\\char\\b_x\\b_x.xmod``；
     - 带 ``res\\`` 前缀的完整路径（演示数据）；
-    - 只有 stem：``blade_0001``，按索引查同名 ``.xmod``。
+    - 只有 stem：``blade_0001``，按索引查同名 ``.xmod``；
+    - 挂件入口：``obj\\part\\part_waist_1_89\\composite``，读取同目录
+      ``composite.ini`` 的 ``Model=`` 后再解析（腰饰 / 背饰等）。
 
     找不到返回空串，由调用方决定跳过并记录，不做猜测性拼路径。
     """
@@ -256,6 +382,11 @@ def resolve_model_path(res_dir: Path, value: str, kind: str = "") -> str:
         for candidate in candidates:
             if asset_exists(Path(res_dir), candidate):
                 return candidate.replace("/", "\\")
+        if raw.rsplit("\\", 1)[-1].lower() == "composite":
+            composite = _resolve_composite_model(
+                Path(res_dir), raw, kind, _depth)
+            if composite:
+                return composite
 
     stem = stem_of(raw)
     hits = [h for h in index_for(res_dir).model_hits(stem) if h]

@@ -1,6 +1,6 @@
 # AGENT.md — 九阴资源包工具（Python 重构版）
 
-> 给后续接手的 AI / 开发者的工作说明。最后更新：2026-12-01。
+> 给后续接手的 AI / 开发者的工作说明。最后更新：2026-12-02。
 > 代码主体在 `lypack/`，本文件位于工作区根目录。
 
 ---
@@ -27,22 +27,27 @@ SoftWareReBuild/
    ├─ main.py                   # 入口（带控制台）
    ├─ main.pyw                  # 入口（无控制台）
    ├─ 启动.bat                  # 双击启动
-   ├─ build.bat                 # PyInstaller 打包
+   ├─ build.bat                 # PyInstaller 打包（调用 LYPackTool.spec）
+   ├─ LYPackTool.spec           # PyInstaller 配置：--onedir、窗口程序、精简依赖
    ├─ requirements.txt          # 可选依赖：ttkbootstrap / Pillow
+   ├─ CHANGELOG.md              # 版本更新日志（由 ly/changelog.py 生成）
    ├─ ly/
+   │  ├─ changelog.py           # 版本更新日志数据源（界面与 CHANGELOG.md 共用）
    │  ├─ core/
    │  │  ├─ pck.py              # PCK0 读写（核心格式，含加密索引 / 增量写回）
    │  │  ├─ respaths.py         # res 包内路径索引、模型路径解析、文本解码
    │  │  ├─ catalog.py          # 装备 / 风物志数据提取与目录构建
    │  │  ├─ modelplan.py        # 单个模型部件的文件角色映射（xmod/dds/mtl）
    │  │  ├─ swapper.py          # 换装配对、冲突检查、按包批量写回
-   │  │  ├─ backup.py           # 原始备份 + 滚动快照
+   │  │  ├─ backup.py           # 原始备份 + restore_bak + 分组还原
+   │  │  ├─ backupmeta.py       # 原始备份指纹 / 游戏更新检测
    │  │  ├─ recover.py          # 按换装记录从原始备份恢复单个资源
    │  │  ├─ history.py          # 已替换记录（按 res 目录保存）
    │  │  ├─ gameproc.py         # 检测游戏进程是否正在运行（新）
    │  │  ├─ dds.py              # DDS / DXT 解码
    │  │  ├─ imaging.py          # 图片预览转 PNG
    │  │  ├─ config.py           # %APPDATA%\LYPackTool\config.json
+   │  │  ├─ cache.py            # %LOCALAPPDATA%\LYPackTool\cache 缓存与清理
    │  │  └─ worker.py           # 后台任务 / 进度 / 取消
    │  └─ ui/
    │     ├─ app.py              # 主窗口（原生菜单栏已移除）
@@ -51,6 +56,7 @@ SoftWareReBuild/
    │     ├─ theme.py            # ttkbootstrap / clam 回退主题（含 DPI 换算）
    │     └─ widgets.py          # 卡片 / 预览 / 状态栏
    ├─ tools/make_demo.py        # 生成演示包与演示 res
+   ├─ tools/make_changelog.py   # 根据 ly/changelog.py 生成根目录 CHANGELOG.md
    ├─ tests/test_pck.py         # 格式读写闭环
    ├─ tests/test_features.py    # DDS / 换装 / 备份 / 记录 / 按记录恢复
    └─ demo/                     # 演示数据（可重新生成）
@@ -65,9 +71,12 @@ SoftWareReBuild/
 ```bat
 python main.py                 :: 启动（带控制台）
 python tools\make_demo.py      :: 重新生成 demo/demo.package 与 demo/demo_res
+python tools\make_changelog.py :: 根据 ly/changelog.py 生成根目录 CHANGELOG.md
 python tests\test_pck.py       :: PCK0 读写闭环
 python tests\test_features.py  :: DDS / 换装 / 备份 / 记录
 build.bat                      :: PyInstaller 打包到 dist\LYPackTool
+python -m PyInstaller --noconfirm --clean LYPackTool.spec
+                               :: 等价于 build.bat（直接调用 spec）
 ```
 
 所有测试必须保持通过；新增功能优先补 `tests/test_features.py` 或新建同风格脚本测试。
@@ -78,9 +87,9 @@ build.bat                      :: PyInstaller 打包到 dist\LYPackTool
 
 1. **写包采用“临时文件 + 原子替换”**，中途失败不能破坏原包
    （见 `pck.py::write_package` / `pck.py::rewrite_package`）。
-2. **换装写文件前必须备份**：首次修改某个包前生成 `<包名>.orig_bak`，
-   每次应用 / 还原前生成 `<包名>.bak_时间戳`，默认保留最近 5 份。
-3. **还原前也要备份当前状态**，保证还原操作本身可撤销。
+2. **换装写文件前必须备份**：首次修改某个包前生成 `<包名>.orig_bak`；
+   不再为每次应用生成滚动快照。
+3. **还原前覆盖保存一份 `<包名>.restore_bak`**，用于撤销最近一次还原，不累积。
 4. **批量修改只写一次、只备份一次**；不要退化成逐件写盘。
 5. **不要在仓库里提交真实客户端资源**、备份文件、`demo/` 之外的大文件。
 6. 界面文案、注释、文档统一使用中文；UI 风格与现有 `theme.py` / `widgets.py` 保持一致。
@@ -88,16 +97,33 @@ build.bat                      :: PyInstaller 打包到 dist\LYPackTool
    当前入口在 `swap_tab._require_game_closed()`（“确认修改 / 应用修改”和“还原备份”均已接入）。
 8. 资源包内部路径使用 Windows 反斜杠；比较时统一 `replace("/", "\\").lower()`。
 9. **按记录恢复只从各个包自己的 `*.orig_bak` 取数据**，只写回该记录涉及的条目，
-   其他修改保持不变；写盘前仍生成快照。同一条目被其他装备的当前记录占用时必须拒绝恢复。
+   其他修改保持不变；写盘前覆盖保存 `restore_bak`。同一条目被其他装备的当前记录
+   占用时必须拒绝恢复；原始备份过期（游戏更新）时必须拒绝恢复。
 10. 真实 PCK0 头部是 `u16 version + payload`（不是旧的 `u16 name_len + u32 reserved`）；
     索引记录偏移是 `u64`。`flags & 4` 表示索引区被流加密，需要调用客户端
     `bin64\fxpackage.dll`（本版本 RVA `0xD0A0`，可用环境变量覆盖）。
 11. 写回时索引固定写成明文（`flags=0`）；未替换条目的 zlib 压缩流必须原样搬运，
     不能为了改 2~4 个文件把 3GB 的模型包整体解压重压。
-12. 换装优先只改**目标目录中已存在的条目**；但武器 `.xmod` 内部直接写贴图文件名，
-    目标目录没有的贴图必须按源文件名追加，否则模型换了、贴图仍显示旧的。
-    追加条目会写进换装记录，按记录恢复时删除；模型可能分布在 `obj_char_b/g`、
-    `obj_weapon`、`obj_npc` 等包，写盘按目标包分组。
+12. 换装优先只改**目标目录中已存在的条目**；但 `.xmod` 内部直接写贴图文件名
+    （武器、风物志、身份装都一样），目标目录没有的贴图必须按源文件名追加，
+    否则模型换了、贴图仍显示旧的。追加条目会写进换装记录，按记录恢复时删除；
+    模型可能分布在 `obj_char_b/g`、`obj_weapon`、`obj_other`、`obj_npc` 等包，
+    写盘按目标包分组。还原窗口把 `obj_other` / `obj_npc` 都归入“坐骑”。
+13. **版本更新日志只改 `ly/changelog.py`**，然后运行 `python tools\make_changelog.py`
+    生成根目录 `CHANGELOG.md`；不要把版本历史硬编码到界面里。发布前同步
+    `ly/version.py` 与 `version_info.txt` 的版本号。
+14. **发布包用 `LYPackTool.spec`，不要再手写 PyInstaller 参数**。spec 里显式排除了
+    开发目录、未使用的重型依赖和 Tcl/Tk 的示例 / 本地化 / 时区数据；新增运行时
+    依赖时先确认它不会被 `EXCLUDES` 误伤，并检查 `dist\LYPackTool\` 体积。
+15. **可再生数据只能写 `%LOCALAPPDATA%\LYPackTool\cache`**；配置、备份和游戏资源
+    不能放进缓存目录。索引 / 目录缓存必须带包大小 + mtime 签名，失效后自动重建；
+    “清理缓存”只删缓存目录与旧版 `%TEMP%\lypack_preview`，并提示
+    `%APPDATA%\LYPackTool\backup_meta.json` 不会被删除。
+16. **原始备份版本指纹写在 `%APPDATA%\LYPackTool\backup_meta.json`**。每次工具写包
+    后更新 `last_written`；发现当前包与 `last_written` 不一致时视为游戏更新 / 外部
+    修改，禁止直接还原，必须先“重建原始基线”。
+17. **重建基线会删除旧 `orig_bak`**，把当前包作为新基线，并把涉及该包的换装记录
+    标记为 `pending`（待重新应用）；不要直接删除这些记录。
 
 ---
 
@@ -109,32 +135,81 @@ build.bat                      :: PyInstaller 打包到 dist\LYPackTool
       （宗派、势力、隐世、世家、帮会、生活、玩法）与风物志服装；
       武器按风物志 11 类细分；坐骑只开放战马。界面与 `swapper.plan_batch()`
       双层校验：性别必须一致、武器类型必须一致、身份装与风物志服装禁止互转。
+- [x] 筛选栏顺序（2026-12-02）：类型下拉移除“全部”，默认“服装”；性别紧跟
+      类型，之后才是分类、细分。定位记录/清单项时会按目标类型自动切换
+      服装/武器/坐骑。“全部”留待后续“自由搭配”模式开放。
 - [x] 身份装白名单（2026-12-02）：以 `res\ini\ui\attire\attire_origin.ini`
       为“当前版本可用身份装”的唯一依据；不在白名单的旧身份装（如小体型
       `s_emei_1_g`）隐藏，并输出隐藏数量。分类按新版服装界面：
       宗派/势力/隐世/世家/帮会/生活/玩法；其中“玩法”取
       `res\ini\form\fashion_suit.ini` 的 `[activity]` 段。
+- [x] 身份装二级分组（2026-12-02）：`attire_origin.ini` 的段名就是客户端
+      左侧的二级分组（`school_shaolin`=少林、`force_yihua`=移花宫、
+      `newschool_gumu`=西山古墓、`shijia_murong`=慕容世家…）。中文名优先取
+      `text.package` 的 `interface.idres` / `phrase.idres`，旧客户端用内置兜底表。
+      列表按“大类 → 门派/势力/世家 → 名称”排序，同一门派的衣服连续显示。
+- [x] 星垂城宗派校服（2026-12-02）：`fashion_suit.ini` 的宗派段和
+      `share\trade\shop.ini` 的“星垂城商店”都列有 `newXX01..03` 三档校服。
+      已补入白名单：少林/武当/峨眉/丐帮/君子堂/唐门/锦衣卫/极乐谷，每派
+      低/中/高 3 套，共 24 套；`newXX10`（旧活动变体）和小体型 `s_*` 仍不收。
+      资源里统一叫“8月版本X门派装”，界面按 QName 还原为“星垂城低级/中级/
+      高级弟子”，并用二级分组区分门派。
 - [x] 风物志部件替换（2026-12-02）：`整套 / 仅衣服（衣/裤/鞋） / 仅头部`。
       衣服与头部共用目录时，`_h` / `_hs` 文件按部位过滤，避免“仅衣服”误换头部。
+- [x] 换装文件完整性（2026-12-02）：身份装 / 风物志按“文件名后缀 → 目录后缀 →
+      mtl 角色 + 部件标记”逐级匹配。贴图名与模型名不一致（如 `b_card001` ↔
+      `b_cdcloth001`）也能原地替换；多份 `.mtl`（含 `_h` 头部材质）与
+      `_physx.chb/.cth` 一并写入；目标确实没有的贴图才按源文件名追加。
+      真实数据自配对实测：503 件身份装、409 件风物志服装除一个备用头部变体外
+      无漏文件。
 - [x] 风物志图标校准（2026-12-02）：`card.ini` 条目的图标统一取
       `gui\special\card\<段号>.png`，服装/武器/坐骑实测 409/352/31 条全部命中；
       不再用 `itemartstatic` 的段号兜底，避免与武器美术 ID 撞号。
+- [x] 风物志腰饰（2026-12-02）：`card.ini` 的 `MainType=5 / SubType=2` 单独归入
+      类型“腰饰”，分类“风物志”，真实客户端共 103 条；模型是
+      `obj\part\part_waist_*`（主要在 `obj_other.package`），入口写成
+      `...\composite` 时按同目录 `composite.ini` 的 `Model=` 解析。
+      其它 `MainType=5` 部位（手饰/背饰/披风/面具）暂不开放。
+      腰饰卡图缺失时回退 `gui\language\chineses\card\<段号>.png`。
+- [x] 腰饰额外战斗特效（2026-12-02）：冰晶莲华（card 649）除模型自带
+      `EffectModel=light_move_1395` 外，`actioneffect.xml` 还有
+      `<EffectItem Name="card649">`（`lianhua_ys01.dds` 莲花粒子）。
+      换装时同步改写目标 `composite.ini` / `effectmodel.ini`，并把来源的
+      `card<ID>` 动作特效复制成目标卡牌；换走时清空目标特效配置。
+      同一批多项都要改 `actioneffect.xml` 时强制分次应用，避免静默覆盖。
+      注意：冰晶莲华对应的“金顶绵掌”莲华风格还依赖游戏内“外观武技书”
+      `book_fwz_CS_em_jdmz01`（`WuJiIndex=2005` → `fwz_CS_em_jdmz2005`）；
+      武技学习/启用是角色服务器状态，客户端资源工具无法代替，只能在界面提示用户。
 - [x] 性别筛选移入换装筛选栏，仅类型=服装时渲染并参与过滤。
 - [x] 预览图自适应缩放：`fit_photo()` 优先用 Pillow 做等比放大/缩小，
       未安装 Pillow 时回退 Tk 的 `zoom` / `subsample`；换装页与资源包预览共用。
 - [x] 移除顶部原生菜单栏：预览开关 / 压缩级别移入资源包工具条，使用说明放到页头，
       `Ctrl+O` / `Ctrl+F` / `F1` 快捷键保留。
 - [x] 换装前检测游戏进程：命中 `fxgame.exe` / `fxlaunch.exe`，或进程可执行文件位于
-      `res` 目录的上一级之下时，禁止“确认修改 / 应用修改 / 还原备份”。
+      `res` 目录的上一级之下时，禁止“确认修改 / 应用修改 / 恢复到最初状态”。
 - [x] “待修改清单”和“替换记录”统一为底部抽屉（互斥打开、同一套动画与遮罩）；
-      破坏性的“还原备份”仍使用独立确认窗口。
+      破坏性的“恢复到最初状态 / 重建基线”使用独立确认窗口。
 - [x] “替换记录”支持**恢复这一项**：从原始备份 `orig_bak` 提取该记录的条目写回，
-      不重置整包还原点；其他装备的修改保持不变，冲突时拒绝并提示。
+      不重置整包还原内容；其他装备的修改保持不变，冲突时拒绝并提示。
+- [x] 还原模型重构（2026-12-02）：取消滚动快照；还原窗口只列 `orig_bak`，
+      按服装男 / 服装女 / 武器 / 坐骑归组（`obj_other` + `obj_npc` 都算坐骑），
+      恢复前列出会撤销的换装记录，成功后按包删除/裁剪记录。还原前覆盖保存
+      `<包名>.restore_bak`。
+- [x] 游戏更新检测（2026-12-02）：`%APPDATA%\LYPackTool\backup_meta.json` 记录
+      原始备份与最后写入指纹；检测到外部更新时阻止直接还原，可“重建原始基线”，
+      旧记录标记为“待重新应用”，支持从替换记录重新应用。
 - [x] 性能优化（面向核显 / 大包）：资源查找改为一次性包内路径索引；预览解码与
       PNG 编码移到后台线程并复用缓存；DDS 解码与缩放改用批量写法（DXT1 约 2 倍、
       缩放约 4 倍，并修复非 4 倍数高度越界）；列表搜索防抖、Treeview 分批插入，
       大列表填充时临时隐藏 Treeview 避免逐块重绘；EquipPicker 批量插入 Listbox；
       抽屉遮罩不再逐帧更新 Toplevel 几何。
+- [x] I/O 与缓存优化（2026-12-02）：`write_package` / `rewrite_package` 改为
+      预留索引区 + 单遍写，大包少一趟全量临时文件读写；单包索引缓存到
+      `%LOCALAPPDATA%\LYPackTool\cache\index`，装备目录按 share/text/ini 与
+      PckData 签名缓存到 `cache\catalog`；`read_asset()` 按索引偏移直接 seek，
+      不再为单个图标 / 贴图重新解析整包；DDS（DXT1/3/5）预览优先走 Pillow。
+      页头“清理缓存”删除 `cache` 目录与旧版 `%TEMP%\lypack_preview`，
+      不影响配置和备份。
 - [x] 演示数据自测全通过（`test_pck.py`、`test_features.py`）。
 - [x] 真实客户端资源包读取校准（2026-12-01）：53 个 `.package` 全部可打开；
       已支持 `flags & 4` 的加密索引、`u64` 偏移与版本化头部。
@@ -191,16 +266,31 @@ build.bat                      :: PyInstaller 打包到 dist\LYPackTool
       `EquipType=Suit/NewSuit`，再按 `attire_origin.ini` 白名单归入
       宗派 / 势力 / 隐世 / 世家 / 帮会 / 生活，`fashion_suit.ini[activity]`
       归入“玩法”；白名单缺失时才退回 QName 前缀推断。
+- [x] 风物志腰饰（2026-12-02）：`MainType=5` 是“挂件”，`SubType` 区分部位
+      （1 手饰、2 腰饰、3 背饰、4 披风、5 面具）。当前只把 `SubType=2`
+      开放为类型“腰饰”，分类“风物志”，共 103 条；腰饰模型都在
+      `obj_other.package` 的 `obj\part\part_waist_*` 目录。
 - [x] 风物志图标（2026-12-02）：`gui\special\card\<段号>.png` 是卡牌实际图标，
       服装/武器/坐骑分别 409/352/31 条全部命中；`itemartstatic` 的段号会与
       武器美术 ID 撞号，**不能**作为卡牌图标的兜底。
 - [x] 当前身份装真值表（2026-12-02）：`res\ini\ui\attire\attire_origin.ini`
       按段名 `school_* / force_* / newschool_* / shijia_* / guild / life`
-      列出当前可用身份装；`fashion_suit.ini` 含更多小体型/旧活动变体，不能拿它
+      列出当前可用身份装；`fashion_suit.ini` 含更多小体型/旧活动变体，不能整体
       判断“当前是否有效”。白名单命中 QName、`[段名]` 或 `source_section`，
       分类以白名单段名为准。
+- [x] 身份装分组名来源（2026-12-02）：`interface.idres` / `phrase.idres`
+      实测覆盖 39/41 个段名（少林、武当、峨眉、第一轩、西山古墓、望辉洲…）；
+      仅 `newschool_tianya`（天涯海阁）和 `newschool_wanghui`（望辉洲）需内置兜底。
+      `origin_main.ini` 的 1/2/3/4 只是“门派/势力/隐士/世家”一级分类，
+      `school_cloth.ini` 是门派校服映射，两者都不是列表二级分组。
+- [x] 星垂城校服真值（2026-12-02）：`share\trade\shop.ini` 的星垂城商店
+      售卖 `newsl01/02/03`、`newwd01/02/03` 等 8 派 × 3 档；对应模型
+      `obj\char\b_newXX01..03` / `g_newXX01..03` 均存在。`newXX10` 只在
+      `origin_marry_item.ini` 出现，不在商店和 `fashion_suit.ini` 宗派段，
+      不作为星垂城三套收录。
 - [x] 预览路径索引已校准：真实目录首次建索引约 8 秒内完成（含 2.9 万条目录解析），
-      索引缓存按包大小 / 修改时间失效。
+      索引缓存按包大小 / 修改时间失效；单包索引持久化到
+      `%LOCALAPPDATA%\LYPackTool\cache\index`，二次启动只加载变化的包。
 
 ### P0：游戏进程检测（代码已校准，待实机确认）
 
@@ -222,8 +312,9 @@ build.bat                      :: PyInstaller 打包到 dist\LYPackTool
       条目内容正确、相邻条目未变、文件头为明文索引；592MB 包耗时约 1.2 秒。
 - [x] 副本端到端演练：`obj_char_g.package`（3.27GB）从副本执行
       “清音衫 → 冰魄”4 个条目替换，写回后逐个条目与目标源文件字节一致；
-      再按记录恢复，4 个条目全部回到原包字节。应用约 58 秒、恢复约 37 秒
-      （包含生成 3.2GB 原始备份与快照）。
+      再按记录恢复，4 个条目全部回到原包字节。旧版本实测应用约 58 秒、
+      恢复约 37 秒（包含生成 3.2GB 原始备份与滚动快照）；新策略不再生成
+      滚动快照，首次之后不再复制整包。
 - [x] 武器副本演练：`obj_weapon.package`（2.4GB）执行
       “九天揽月琴 → 凰台游梦”，20 个条目（含 13 个按源文件名追加的贴图）
       写回后全部与源文件一致；恢复后新增贴图被删除、原有条目回到原包字节。
@@ -231,12 +322,12 @@ build.bat                      :: PyInstaller 打包到 dist\LYPackTool
 - [x] 单件换装进游戏确认（2026-12-02）：
       服装“清音衫 → 冰魄”、武器“九天揽月琴 → 凰台游梦”均生效；
       武器贴图缺失问题已由“按 xmod 引用追加源贴图”修复。
-- [ ] 单件“改回原来” → 再进游戏确认恢复（武器追加贴图也应在恢复后消失）。
-- [ ] 批量换装（≥2 件，最好跨 `obj_char_b` / `obj_char_g`）→ 确认每个包各 1 份快照 →
-      还原该批次 → 确认整批回退。
+- [ ] 单件“恢复到最初状态” → 再进游戏确认恢复（武器追加贴图也应在恢复后消失）。
+- [ ] 批量换装（≥2 件，最好跨 `obj_char_b` / `obj_char_g`）→ 确认每个包只写一次、
+      首次只生成 `orig_bak` → 恢复原始包 → 确认整批回退。
 - [ ] 批量换装后，在“替换记录”里只恢复其中一项 → 确认其他项保持不变。
-- [ ] 确认备份命名、保留份数、替换记录与多包备份（`;` 分隔）对应正确。
-- [ ] 确认游戏运行时“确认修改 / 还原备份 / 恢复这一项”都会被拦截。
+- [ ] 确认 `restore_bak`、按包裁剪记录、游戏更新后“待重新应用”流程正确。
+- [ ] 确认游戏运行时“确认修改 / 恢复到最初状态 / 重建基线 / 恢复这一项”都会被拦截。
 
 ### P1：仍存在的缺口
 
@@ -301,16 +392,25 @@ for pkg_path in sorted(res.glob("*.package")):
 - 身份装归类依赖 `IDENTITY_RULES` 里的 QName / 段名前缀；客户端新增门派、势力或
   世家时，需要同步补充前缀，否则会落到“其他”。改了前缀后要跑
   `tests/test_features.py::test_swap_filters` 并抽查真实目录归类数量。
+  二级分组名优先从 `interface.idres / phrase.idres` 读取；新增段名若暂无中文名，
+  会在列表里只显示“身份装·大类”，需要补 `IDENTITY_SUBGROUP_LABELS` 兜底。
+  星垂城校服依赖 `fashion_suit.ini` 宗派段的 `newXX01..03`；客户端若改成
+  其它命名或增加第 4 档，需要同步调整 `STAR_CITY_RE` / `STAR_CITY_TIERS`。
 - 坐骑目前只收录 `card.ini` 的 `MainType=3`（战马）；`new_ride.ini` 里的普通坐骑
   没有可用的模型路径映射，暂未纳入“普通战马 ↔ 风物志战马”替换。
 - 身份装是一整身 `Suit` 模型，风物志服装是衣/帽/裤/鞋分部件；两者结构不同，
   已禁止互转。风物志目标缺少头部时，只替换存在的部件，缺失部件保持原样。
-- 备份是完整文件副本，`obj_char_b/g` 单个包约 3.2GB，原始备份 + 5 份快照可能占用
-  10GB 以上。首次对真实模型包动手前请确认磁盘空间。
+- 备份是完整文件副本，`obj_char_b/g` 单个包约 3.2GB；新策略最多保留
+  4 个 `orig_bak` + 4 个 `restore_bak`（坐骑两个包按需）。首次对真实模型包
+  动手前仍请确认磁盘空间。
+- 游戏更新后，旧 `orig_bak` 会被指纹检测标记为过期；重建基线会删除旧备份，
+  并把旧换装记录转为“待重新应用”。如果当前包仍包含旧换装，重建前应先确认
+  当前外观是否已是官方状态，避免把旧外观烘进新基线。
 - `rewrite_package()` 依赖原包里未被替换条目的 zlib 流可直接搬运；如果某客户端版本
   对条目数据做了额外编码（当前 53 个包未发现），需要重新评估。
-- 真实 `equipment.ini` 约 12MB / 2.9 万条，加载目录约 8 秒；这是后台线程完成的，
-  但低配机器可能更慢。
+- 真实 `equipment.ini` 约 12MB / 2.9 万条，首次加载目录约 8 秒；这是后台线程
+  完成的，但低配机器可能更慢。之后会命中 `%LOCALAPPDATA%\LYPackTool\cache`
+  下的索引 / 目录缓存，通常 1 秒内完成；清理缓存后首次会重新建立。
 - `ttkbootstrap` 是可选依赖；所有 UI 改动都必须在未安装它的 clam 回退主题下也能正常显示。
   不要换回 sv-ttk：它是 PNG 贴图主题，每个 ttk 控件重绘都要做 alpha 合成，
   实测切页 400~460 ms、抽屉 36 ms/帧（ttkbootstrap / clam 约 35~110 ms、6 ms/帧）。

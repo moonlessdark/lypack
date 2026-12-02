@@ -45,6 +45,8 @@ def _category_of(equip_type: str) -> str:
         return "武器"
     if "坐骑" in text or "战马" in text or "mount" in text:
         return "坐骑"
+    if "腰饰" in text or "waist" in text:
+        return "腰饰"
     if any(k in text for k in ("时装", "服饰", "衣服", "服装",
                                "cloth", "fashion", "dress", "身份装")):
         return "时装"
@@ -67,6 +69,10 @@ class SwapRecord:
     replacements: list[tuple[str, str]] = field(default_factory=list)
     batch: str = ""
     batch_size: int = 1
+    # active：当前已应用；pending：旧基线换装，等待在新客户端上重新应用
+    status: str = "active"
+    pending_reason: str = ""
+    packages: list[str] = field(default_factory=list)
 
     @property
     def category(self) -> str:
@@ -75,6 +81,10 @@ class SwapRecord:
     @property
     def batch_label(self) -> str:
         return f"批量 {self.batch_size} 件" if self.batch_size > 1 else "单件"
+
+    @property
+    def status_label(self) -> str:
+        return "待重新应用" if self.status == "pending" else "已应用"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -90,6 +100,9 @@ class SwapRecord:
             "replacements": [list(pair) for pair in self.replacements],
             "batch": self.batch,
             "batch_size": self.batch_size,
+            "status": self.status,
+            "pending_reason": self.pending_reason,
+            "packages": list(self.packages),
         }
 
     @classmethod
@@ -111,6 +124,9 @@ class SwapRecord:
             replacements=replacements,
             batch=str(raw.get("batch", "")),
             batch_size=max(1, int(raw.get("batch_size", 1) or 1)),
+            status=str(raw.get("status", "active") or "active"),
+            pending_reason=str(raw.get("pending_reason", "")),
+            packages=[str(name) for name in (raw.get("packages") or [])],
         )
 
 
@@ -139,11 +155,23 @@ class SwapHistory:
         """每个“当前装备”只保留最后一次替换结果。
 
         同一个装备被连续替换多次时，较早的记录仍保留在 ``records()`` 里，
-        这样“改回原来”后可以自动恢复成上一次的替换结果。
+        供历史查看与按记录恢复使用；待重新应用的记录不参与当前标记。
         """
         latest: dict[str, SwapRecord] = {}
         for rec in self.records(res_dir):
+            if rec.status != "active":
+                continue
             # pop 后再插入，让顺序反映“最后一次操作”的先后
+            latest.pop(rec.source_key, None)
+            latest[rec.source_key] = rec
+        return list(latest.values())
+
+    def pending_records(self, res_dir: str | Path) -> list[SwapRecord]:
+        """返回等待重新应用的记录（每个装备只保留最后一次）。"""
+        latest: dict[str, SwapRecord] = {}
+        for rec in self.records(res_dir):
+            if rec.status != "pending":
+                continue
             latest.pop(rec.source_key, None)
             latest[rec.source_key] = rec
         return list(latest.values())
@@ -164,12 +192,14 @@ class SwapHistory:
         replaced: int,
         backup: str = "",
         replacements: list[tuple[str, str]] | None = None,
+        packages: list[str] | None = None,
     ) -> SwapRecord:
         """追加一条操作记录：source 被替换成 target。"""
         return self.add_batch(
             res_dir,
             [(source, target, replaced, replacements)],
             backup=backup,
+            packages=packages,
         )[0]
 
     def add_batch(
@@ -180,6 +210,8 @@ class SwapHistory:
         *,
         backup: str = "",
         batch: str = "",
+        packages: list[str] | None = None,
+        entry_packages: list[list[str]] | None = None,
     ) -> list[SwapRecord]:
         """追加一整批换装记录，共用同一份备份与批次号。
 
@@ -192,7 +224,10 @@ class SwapHistory:
         batch_id = batch or now.strftime("%Y%m%d_%H%M%S_%f")
         time_text = now.strftime("%Y-%m-%d %H:%M:%S")
         records: list[SwapRecord] = []
-        for source, target, replaced, replacements in entries:
+        for order, (source, target, replaced, replacements) in enumerate(entries):
+            own_packages = (entry_packages[order]
+                            if entry_packages and order < len(entry_packages)
+                            else packages)
             records.append(SwapRecord(
                 source_key=source.key,
                 source_label=source.label,
@@ -206,6 +241,7 @@ class SwapHistory:
                 replacements=list(replacements or []),
                 batch=batch_id,
                 batch_size=len(entries),
+                packages=list(own_packages or []),
             ))
         key = normalize_dir(res_dir)
         items = list(self._data.get(key, []))
@@ -247,6 +283,84 @@ class SwapHistory:
                 self.save()
                 return True
         return False
+
+    def mark_pending_for_packages(self, res_dir: str | Path,
+                                  package_names: list[str],
+                                  reason: str = "") -> int:
+        """把涉及指定包的“已应用”记录标为待重新应用。"""
+        wanted = {str(name).lower() for name in package_names if name}
+        key = normalize_dir(res_dir)
+        items = self._data.get(key, [])
+        changed = 0
+        for raw in items:
+            if str(raw.get("status", "active")) != "active":
+                continue
+            packages = {str(name).lower() for name in (raw.get("packages") or [])}
+            # 旧记录没有 packages 字段，无法判断归属；保守地一起标记。
+            if packages and not (packages & wanted):
+                continue
+            raw["status"] = "pending"
+            raw["pending_reason"] = reason or "游戏资源已更新"
+            changed += 1
+        if changed:
+            self._data[key] = items
+            self.save()
+        return changed
+
+    def drop_replacements(self, res_dir: str | Path, predicate,
+                          *, status: str = "active") -> int:
+        """按目标条目裁剪记录；返回移除的条目数。
+
+        ``predicate(dst_name)`` 返回 True 表示该条目属于被还原的包。
+        跨包记录只删除对应条目，其他包的部分继续保留。
+        """
+        key = normalize_dir(res_dir)
+        items = self._data.get(key, [])
+        removed = 0
+        kept: list[dict[str, Any]] = []
+        for raw in items:
+            if status and str(raw.get("status", "active")) != status:
+                kept.append(raw)
+                continue
+            pairs = raw.get("replacements") or []
+            remain = [pair for pair in pairs
+                      if not (isinstance(pair, (list, tuple)) and len(pair) == 2
+                              and predicate(str(pair[0])))]
+            if len(remain) != len(pairs):
+                removed += len(pairs) - len(remain)
+                raw["replacements"] = remain
+                try:
+                    raw["replaced"] = max(
+                        0, int(raw.get("replaced", 0) or 0)
+                        - (len(pairs) - len(remain)))
+                except (TypeError, ValueError):
+                    raw["replaced"] = len(remain)
+            if remain:
+                kept.append(raw)
+        if removed:
+            if kept:
+                self._data[key] = kept
+            else:
+                self._data.pop(key, None)
+            self.save()
+        return removed
+
+    def remove_pending(self, res_dir: str | Path,
+                       source_keys: list[str]) -> int:
+        wanted = set(source_keys)
+        key = normalize_dir(res_dir)
+        items = self._data.get(key, [])
+        kept = [raw for raw in items
+                if not (str(raw.get("status", "active")) == "pending"
+                        and raw.get("source_key") in wanted)]
+        removed = len(items) - len(kept)
+        if removed:
+            if kept:
+                self._data[key] = kept
+            else:
+                self._data.pop(key, None)
+            self.save()
+        return removed
 
     def clear(self, res_dir: str | Path) -> None:
         self._data.pop(normalize_dir(res_dir), None)

@@ -19,6 +19,7 @@ from .catalog import (
     CATEGORY_CLOTHING,
     CATEGORY_MOUNT,
     CATEGORY_OTHER,
+    CATEGORY_WAIST,
     CATEGORY_WEAPON,
     DATA_FILES,
     DATA_PACKAGE_HINTS,
@@ -42,11 +43,14 @@ from .catalog import (
     parse_key_values,
     read_asset_bytes,
 )
-from .backup import create_snapshot, ensure_original, prune_snapshots
+from . import backupmeta
+from .backup import ensure_original, original_path
+from .effectplan import ACTION_EFFECT_PATH, swap_card_effect
 from .modelplan import plan_model_pair
 from .pck import PckPackage, WriteEntry, rewrite_package
 from .respaths import (
     clear_asset_index,
+    decode_text,
     find_asset_exact,
     norm_rel,
     read_asset,
@@ -65,6 +69,8 @@ class SwapPlan:
     unresolved: list[str] = field(default_factory=list)
     original: ArtItem | None = None
     target: ArtItem | None = None
+    # 本次计划实际会写入的资源包（模型包、图标包、ini 特效包等）。
+    packages: list[Path] = field(default_factory=list)
 
 
 @dataclass
@@ -84,8 +90,9 @@ class BatchPlan:
     def packages(self) -> list[Path]:
         seen: list[Path] = []
         for plan in self.plans:
-            if plan.package not in seen:
-                seen.append(plan.package)
+            for package in (plan.packages or [plan.package]):
+                if package not in seen:
+                    seen.append(package)
         return seen
 
 
@@ -179,9 +186,38 @@ def validate_pair(original: ArtItem, target: ArtItem,
     elif original.category == CATEGORY_MOUNT:
         if original.subcategory != target.subcategory:
             return "坐骑只支持战马之间替换。"
+    elif original.category == CATEGORY_WAIST:
+        if original.subcategory != target.subcategory:
+            return "腰饰只支持风物志腰饰之间替换。"
     elif original.category != CATEGORY_OTHER:
         return "当前分类不支持换装。"
     return ""
+
+
+def _card_id(item: ArtItem) -> str:
+    qname = (item.qname or "").strip()
+    return qname if item.key.startswith("card:") and qname.isdigit() else ""
+
+
+def _plan_action_effect(
+    res: Path, original: ArtItem, target: ArtItem
+) -> tuple[str, bytes, Path] | None:
+    """把来源卡牌的 ``card<ID>`` 动作特效复制到当前卡牌。"""
+    source_id = _card_id(target)
+    dest_id = _card_id(original)
+    if not source_id or not dest_id or source_id == dest_id:
+        return None
+    hit = find_asset_exact(res, ACTION_EFFECT_PATH)
+    if hit is None:
+        return None
+    data = read_asset(res, ACTION_EFFECT_PATH)
+    if not data:
+        return None
+    text, changed = swap_card_effect(
+        decode_text(data), source_id, dest_id)
+    if not changed:
+        return None
+    return ACTION_EFFECT_PATH, text.encode("utf-8"), Path(hit[0])
 
 
 def plan_swap(catalog: Catalog, original: ArtItem, target: ArtItem,
@@ -198,6 +234,7 @@ def plan_swap(catalog: Catalog, original: ArtItem, target: ArtItem,
     additions: list[tuple[Path, str, str, bytes]] = []
     unresolved: list[str] = []
     package: Path | None = None
+    packages: list[Path] = []
 
     for kind, dst_model, src_model in _paired_models(original, target, chosen,
                                                      scope):
@@ -209,6 +246,8 @@ def plan_swap(catalog: Catalog, original: ArtItem, target: ArtItem,
             replacements.append((dst_model, src_model))
             continue
         package = package or file_plan.package
+        if file_plan.package not in packages:
+            packages.append(file_plan.package)
         replacements.extend(file_plan.replacements)
         payloads.update(file_plan.payloads)
         for add_dst, add_src, data in file_plan.additions:
@@ -226,6 +265,17 @@ def plan_swap(catalog: Catalog, original: ArtItem, target: ArtItem,
             # icon.package 里，单独为一张图标重写整包不划算。
             if package is not None and dest_pkg == package:
                 replacements.append((original.icon, target.icon))
+                if dest_pkg not in packages:
+                    packages.append(dest_pkg)
+
+    # 卡牌附带的动作特效（如冰晶莲华的 card649）跟外观一起换走。
+    effect = _plan_action_effect(res, original, target)
+    if effect is not None:
+        effect_path, effect_data, effect_pkg = effect
+        replacements.append((effect_path, f"card-effect:{target.qname}"))
+        payloads[norm_rel(effect_path)] = effect_data
+        if effect_pkg not in packages:
+            packages.append(effect_pkg)
 
     seen: set[str] = set()
     deduped: list[tuple[str, str]] = []
@@ -248,7 +298,8 @@ def plan_swap(catalog: Catalog, original: ArtItem, target: ArtItem,
     return SwapPlan(package=package or (res / OBJ_PACKAGE),
                     replacements=deduped, payloads=payloads,
                     additions=deduped_add, unresolved=unresolved,
-                    original=original, target=target)
+                    original=original, target=target,
+                    packages=packages or [package or (res / OBJ_PACKAGE)])
 
 
 def plan_batch(
@@ -279,6 +330,15 @@ def plan_batch(
                 break
             claims[dst_key] = src_key
             owner = owners.get(dst_key)
+            # 动作特效是整张 actioneffect.xml：同一批多项都基于同一份原文件
+            # 生成新内容，最后只会保留一份。强制分次应用，避免静默丢特效。
+            if dst_key == norm_rel(ACTION_EFFECT_PATH) and owner is not None:
+                other = accepted[owner[0]]
+                other_label = other.original.label if other.original else "另一项"
+                conflict = (f"「{original.label} → {target.label}」与"
+                            f"「{other_label}」同一批都要修改动作特效，"
+                            "请分次应用。")
+                break
             if owner is not None and owner[1] != src_key:
                 other = accepted[owner[0]]
                 other_label = other.original.label if other.original else "另一项"
@@ -380,18 +440,16 @@ def apply_batch(
                 original = ensure_original(pkg_path)
                 if original is not None:
                     log.append(f"已保存原始备份：{original.name}")
-                snapshot = create_snapshot(pkg_path)
-                if snapshot is not None:
-                    log.append(f"已备份：{snapshot.name}")
-                    if on_backup is not None:
-                        on_backup(snapshot)
-                    removed = prune_snapshots(pkg_path, backup_keep, protect=snapshot)
-                    if removed:
-                        log.append(f"已清理旧备份：{len(removed)} 份")
+                # 不再为每次应用复制整包快照；只保留首次的 orig_bak。
+                target = original or original_path(pkg_path)
+                if target.is_file() and on_backup is not None:
+                    on_backup(target)
 
             rewrite_package(pkg, repl_map, additions=add_entries,
                             level=6, progress=progress,
+                            stage=getattr(progress, "stage", None),
                             before_replace=pkg.close)
+            backupmeta.record_written(pkg_path)
             if total_groups > 1 and progress:
                 progress(group_no, total_groups, pkg_path.name)
         finally:
@@ -472,8 +530,14 @@ def validate_res_dir(res_dir: str | Path) -> tuple[list[str], list[str]]:
             if found:
                 continue
             if key in OPTIONAL_DATA_FILES:
-                warnings.append(
-                    f"未找到可选数据文件 {internal}；身份装不会按新版界面过滤。")
+                if key in ("interface", "phrase"):
+                    warnings.append(
+                        f"未找到可选数据文件 {internal}；"
+                        "身份装分组名将使用内置兜底。")
+                else:
+                    warnings.append(
+                        f"未找到可选数据文件 {internal}；"
+                        "身份装不会按新版界面过滤。")
                 continue
             hint = DATA_PACKAGE_HINTS.get(key, "数据包")
             errors.append(f"所有数据包中都没有 {internal}（首选 {hint}）")

@@ -14,13 +14,21 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from ly.core import backup, recover, swapper  # noqa: E402
+# 测试缓存 / 备份元数据写到临时目录，避免污染真实用户目录。
+_CACHE_TMP = tempfile.mkdtemp(prefix="lypack_test_cache_")
+_META_TMP = tempfile.mkdtemp(prefix="lypack_test_meta_")
+os.environ["LYPACK_CACHE_DIR"] = _CACHE_TMP
+os.environ["LYPACK_META_DIR"] = _META_TMP
+
+from ly.core import backup, backupmeta, effectplan, recover, swapper  # noqa: E402
 from ly.core import catalog as catalog_mod  # noqa: E402
 from ly.core.config import Config  # noqa: E402
 from ly.core.dds import decode_dds  # noqa: E402
 from ly.core.history import SwapHistory, SwapRecord  # noqa: E402
 from ly.core.pck import PckPackage, WriteEntry, write_package  # noqa: E402
 from ly.core.modelplan import plan_model_pair  # noqa: E402
+from ly.core.respaths import (clear_asset_index, find_asset_exact,
+                              read_asset, resolve_model_path)  # noqa: E402
 
 DEMO_RES = ROOT / "demo" / "demo_res"
 
@@ -61,6 +69,64 @@ def test_dds_odd_size() -> None:
     print("DDS odd size OK")
 
 
+def test_dds_preview() -> None:
+    """DDS 预览统一走缓存目录；有 Pillow 时使用原生 DXT 解码。"""
+    from ly.core.imaging import build_preview_bytes
+
+    with PckPackage.open(DEMO_RES / "obj_char.package") as pkg:
+        entry = next(e for e in pkg.entries if e.name.endswith(".dds"))
+        data = pkg.read_entry(entry)
+    preview = build_preview_bytes(data, ".dds")
+    assert preview.path is not None and preview.path.is_file(), preview.error
+    assert (preview.width, preview.height) == (96, 96), preview
+    print("DDS preview OK")
+
+
+def test_index_cache_and_direct_read() -> None:
+    """索引缓存 + 偏移直读：缓存命中时不需要重新打开 / 解析整个包。"""
+    from unittest.mock import patch
+
+    from ly.core import respaths
+    from ly.core.cache import cache_root
+
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        shutil.copytree(DEMO_RES, res)
+        clear_asset_index(res)
+        with PckPackage.open(res / "obj_char.package") as pkg:
+            entry = next(e for e in pkg.entries if e.name.endswith(".dds"))
+            name, data = entry.name, pkg.read_entry(entry)
+
+        hit = find_asset_exact(res, name)
+        assert hit is not None and len(hit) == 4, hit
+        assert read_asset(res, name) == data
+        assert any((cache_root() / "index").glob("*.cache")), "应写入单包索引缓存"
+
+        clear_asset_index(res)
+        with patch.object(respaths.PckPackage, "open",
+                          side_effect=AssertionError("缓存命中时不应重开包")):
+            assert read_asset(res, name) == data
+        print("index cache + direct read OK")
+
+
+def test_catalog_cache() -> None:
+    """第二次加载目录应命中 PckData / Catalog 缓存，不再解析 ini。"""
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        shutil.copytree(DEMO_RES, res)
+        clear_asset_index(res)
+        first = swapper.load_catalog(res)
+        labels = [it.label for it in first.items]
+
+        with patch.object(catalog_mod, "parse_ini",
+                          side_effect=AssertionError("目录缓存命中时不应重解析")):
+            second = swapper.load_catalog(res)
+        assert [it.label for it in second.items] == labels
+        print("catalog cache OK")
+
+
 def test_swap() -> None:
     with tempfile.TemporaryDirectory() as td:
         res = Path(td) / "res"
@@ -76,22 +142,23 @@ def test_swap() -> None:
         n, log = swapper.apply_swap(
             cat, plan, on_backup=lambda p: captured.__setitem__("bak", p))
         assert n >= 2, log
-        assert captured["bak"].is_file(), "应通过 on_backup 返回备份路径"
+        assert captured["bak"].name.endswith(".orig_bak")
         assert captured["bak"].read_bytes() == original_bytes
-        backups = list(res.glob("obj_char.package.bak_*"))
-        assert backups, "应生成备份"
+        assert not list(res.glob("obj_char.package.bak_*")), \
+            "新策略不再生成滚动快照"
         orig = res / "obj_char.package.orig_bak"
         assert orig.is_file(), "应创建原始备份"
         assert orig.read_bytes() == original_bytes
+        assert backupmeta.state(res / "obj_char.package") == "ok"
         with PckPackage.open(res / "obj_char.package") as pkg:
             e = next(e for e in pkg.entries if e.name.endswith("g_qingyi.xmod"))
             assert pkg.read_entry(e).startswith(b"XMOD-FEIXUE")
 
-        # 再次替换并使用 keep=1，旧快照应被清理，但原始备份保留
+        # 再次替换：仍然不生成滚动快照，原始备份保持不变
         plan2 = swapper.plan_swap(cat, dst, src)
-        n2, log2 = swapper.apply_swap(cat, plan2, backup_keep=1)
+        n2, log2 = swapper.apply_swap(cat, plan2)
         assert n2 >= 2, log2
-        assert len(list(res.glob("obj_char.package.bak_*"))) == 1
+        assert not list(res.glob("obj_char.package.bak_*"))
         assert orig.read_bytes() == original_bytes
         print("swap OK:", n, "replacements")
 
@@ -117,9 +184,9 @@ def test_batch_swap() -> None:
         assert len(applied) == 2, log
         assert sum(n for _plan, n in applied) >= 4, log
 
-        # 整批只生成一份快照，且快照内容就是修改前的包
-        backups = list(res.glob("obj_char.package.bak_*"))
-        assert len(backups) == 1, [p.name for p in backups]
+        # 新策略只保留一份原始备份，不再生成滚动快照
+        assert not list(res.glob("obj_char.package.bak_*"))
+        assert captured["bak"].name.endswith(".orig_bak")
         assert captured["bak"].read_bytes() == original_bytes
         assert (res / "obj_char.package.orig_bak").read_bytes() == original_bytes
 
@@ -189,6 +256,109 @@ def test_model_role_mapping() -> None:
         assert data[dest[:-5] + "s.dds"] == b"NEW-SPECULAR"
         assert b"DiffuseMap=g_old.dds" in data[dest[:-5] + ".mtl"]
         print("model role mapping OK")
+
+
+def test_cross_named_textures() -> None:
+    """贴图名与模型名不一致（b_card001 -> b_cdcloth001）时也要原地替换并重写 mtl。"""
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        dest = r"res\obj\char\b_card001\b_card001.xmod"
+        source = r"res\obj\char\b_card002\b_card002.xmod"
+
+        def tex(dir_name, stem):
+            return [
+                WriteEntry(rf"res\obj\char\{dir_name}\{stem}_d.dds", b"OLD-D"),
+                WriteEntry(rf"res\obj\char\{dir_name}\{stem}_n.dds", b"OLD-N"),
+                WriteEntry(rf"res\obj\char\{dir_name}\{stem}_s.dds", b"OLD-S"),
+            ]
+
+        write_package(res / "obj_char_b.package", [
+            WriteEntry(dest, b"OLD-XMOD"),
+            WriteEntry(r"res\obj\char\b_card001\b_card001.mtl",
+                       b"[b_card001]\nDiffuseMap=b_CDcloth001_d.dds\n"
+                       b"BumpMap=b_CDcloth001_n.dds\n"
+                       b"SpecularMap=b_CDcloth001_s.dds\n"),
+            *tex("b_card001", "b_cdcloth001"),
+            WriteEntry(source, b"NEW-XMOD"),
+            WriteEntry(r"res\obj\char\b_card002\b_card002.mtl",
+                       b"[standard_1]\nDiffuseMap=b_CDcloth002_d.dds\n"
+                       b"BumpMap=b_CDcloth002_n.dds\n"
+                       b"SpecularMap=b_CDcloth002_s.dds\n"),
+            *tex("b_card002", "b_cdcloth002"),
+        ])
+        plan = plan_model_pair(res, dest, source, kind="Cloth")
+        assert not plan.unresolved, plan.unresolved
+        assert not plan.additions, plan.additions
+        mapping = {dst.lower(): src.lower() for dst, src in plan.replacements}
+        assert mapping[dest.lower()] == source.lower()
+        for suffix in ("d", "n", "s"):
+            dst = rf"res\obj\char\b_card001\b_cdcloth001_{suffix}.dds".lower()
+            src = rf"res\obj\char\b_card002\b_cdcloth002_{suffix}.dds".lower()
+            assert mapping[dst] == src, mapping
+        mtl = plan.payloads[r"res\obj\char\b_card001\b_card001.mtl".lower()]
+        assert b"b_cdcloth001_d.dds" in mtl, mtl
+        assert b"b_cdcloth001_n.dds" in mtl, mtl
+        assert b"b_cdcloth001_s.dds" in mtl, mtl
+        assert b"b_CDcloth002" not in mtl, mtl
+        print("cross named textures OK")
+
+
+def test_identity_all_parts() -> None:
+    """身份装整身模型：头部材质、_physx 物理文件也要跟着替换。"""
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        dest = r"res\obj\char\b_old\b_old.xmod"
+        source = r"res\obj\char\b_new\b_new.xmod"
+
+        def part(dir_name, stem, tag):
+            files = [
+                WriteEntry(rf"res\obj\char\{dir_name}\{stem}.xmod", tag + b"-XMOD"),
+                WriteEntry(rf"res\obj\char\{dir_name}\{stem}_d.dds", tag + b"-D"),
+                WriteEntry(rf"res\obj\char\{dir_name}\{stem}_n.dds", tag + b"-N"),
+                WriteEntry(rf"res\obj\char\{dir_name}\{stem}_s.dds", tag + b"-S"),
+                WriteEntry(rf"res\obj\char\{dir_name}\{stem}.mtl",
+                           f"[{stem}]\nDiffuseMap={stem}_d.dds\n"
+                           f"BumpMap={stem}_n.dds\nSpecularMap={stem}_s.dds\n"
+                           .encode("latin-1")),
+                WriteEntry(rf"res\obj\char\{dir_name}\{stem}_h.xmod", tag + b"-H-XMOD"),
+                WriteEntry(rf"res\obj\char\{dir_name}\{stem}_h_d.dds", tag + b"-H-D"),
+                WriteEntry(rf"res\obj\char\{dir_name}\{stem}_h_n.dds", tag + b"-H-N"),
+                WriteEntry(rf"res\obj\char\{dir_name}\{stem}_h_s.dds", tag + b"-H-S"),
+                WriteEntry(rf"res\obj\char\{dir_name}\{stem}_h.mtl",
+                           f"[{stem}_h]\nDiffuseMap={stem}_h_d.dds\n"
+                           f"BumpMap={stem}_h_n.dds\nSpecularMap={stem}_h_s.dds\n"
+                           .encode("latin-1")),
+                WriteEntry(rf"res\obj\char\{dir_name}\{stem}_physx.xmod", tag + b"-PHYSX"),
+                WriteEntry(rf"res\obj\char\{dir_name}\{stem}_physx.chb", tag + b"-CHB"),
+                WriteEntry(rf"res\obj\char\{dir_name}\{stem}_physx.cth", tag + b"-CTH"),
+            ]
+            return files
+
+        write_package(res / "obj_char_b.package",
+                      part("b_old", "b_old", b"OLD") + part("b_new", "b_new", b"NEW"))
+        plan = plan_model_pair(res, dest, source, kind="Suit")
+        assert not plan.unresolved, plan.unresolved
+        assert not plan.additions, plan.additions
+        mapping = {dst.lower(): src.lower() for dst, src in plan.replacements}
+        for suffix in ("", "_h", "_physx"):
+            dst = rf"res\obj\char\b_old\b_old{suffix}.xmod".lower()
+            src = rf"res\obj\char\b_new\b_new{suffix}.xmod".lower()
+            assert mapping[dst] == src, (suffix, mapping)
+        for suffix in ("_d", "_n", "_s", "_h_d", "_h_n", "_h_s"):
+            dst = rf"res\obj\char\b_old\b_old{suffix}.dds".lower()
+            src = rf"res\obj\char\b_new\b_new{suffix}.dds".lower()
+            assert mapping[dst] == src, (suffix, mapping)
+        for suffix in ("_physx.chb", "_physx.cth"):
+            dst = rf"res\obj\char\b_old\b_old{suffix}".lower()
+            src = rf"res\obj\char\b_new\b_new{suffix}".lower()
+            assert mapping[dst] == src, (suffix, mapping)
+        main_mtl = plan.payloads[r"res\obj\char\b_old\b_old.mtl".lower()]
+        head_mtl = plan.payloads[r"res\obj\char\b_old\b_old_h.mtl".lower()]
+        assert b"b_old_d.dds" in main_mtl and b"b_old_h_d" not in main_mtl, main_mtl
+        assert b"b_old_h_d.dds" in head_mtl and b"b_old_d.dds" not in head_mtl, head_mtl
+        print("identity all parts OK")
 
 
 def test_shared_dir_parts() -> None:
@@ -324,7 +494,109 @@ def test_backup() -> None:
         assert points[0].kind == "original"
         assert [p.kind for p in points[1:]] == ["snapshot"] * 3
         assert points[1].time_text == "2026-01-01 00:00:06"
+
+        # “改回原来”要能发现所有有备份的包，而不是只查 obj_char.package
+        other = pkg.parent / "obj_weapon.package"
+        other.write_bytes(b"no-backup")
+        assert backup.packages_with_backups(pkg.parent) == [pkg]
         print("backup OK")
+
+
+def test_restore_groups_and_safety() -> None:
+    """还原窗口按逻辑类别归组；坐骑合并 obj_other / obj_npc。"""
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        names = ["obj_char_b.package", "obj_char_g.package",
+                 "obj_weapon.package", "obj_other.package",
+                 "obj_npc.package", "obj_other_unknown.package"]
+        for name in names:
+            package = res / name
+            package.write_bytes(b"NOW-" + name.encode())
+            backup.ensure_original(package)
+            (res / (name + ".orig_bak")).write_bytes(b"ORIG-" + name.encode())
+
+        groups = {group.label: group for group in backup.restore_groups(res)}
+        assert set(groups) == {"服装男", "服装女", "武器", "坐骑", "其他"}
+        assert [p.name for p in groups["坐骑"].packages] == [
+            "obj_other.package", "obj_npc.package"]
+
+        weapon = res / "obj_weapon.package"
+        safety = backup.create_safety(weapon)
+        assert safety is not None and safety.name.endswith(".restore_bak")
+        assert safety.read_bytes() == weapon.read_bytes()
+        backup.restore_original(weapon)
+        assert weapon.read_bytes() == b"ORIG-obj_weapon.package"
+
+        # 重建基线：当前包成为新原始备份，旧备份被替换，安全快照删除
+        new = res / "obj_char_b.package"
+        new.write_bytes(b"NEW-GAME-VERSION")
+        backup.rebase_original(new)
+        assert backup.original_path(new).read_bytes() == b"NEW-GAME-VERSION"
+        assert not backup.safety_path(new).exists()
+        print("restore groups / safety OK")
+
+
+def test_backupmeta_stale_and_rebase() -> None:
+    """工具写入后指纹有效；外部改写后过期；重建基线后恢复有效。"""
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        package = res / "obj_char_g.package"
+        package.write_bytes(b"GAME-V1")
+        backup.ensure_original(package)
+        assert backupmeta.state(package) == "ok"
+
+        package.write_bytes(b"GAME-V2-UPDATED")
+        assert backupmeta.state(package) == "stale"
+
+        backup.rebase_original(package)
+        assert backupmeta.state(package) == "ok"
+        assert backup.original_path(package).read_bytes() == b"GAME-V2-UPDATED"
+        print("backup metadata / rebase OK")
+
+
+def test_history_pending_and_drop() -> None:
+    """换装记录支持待重新应用，并按包裁剪跨包记录。"""
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        hist = SwapHistory(Config(Path(td) / "config.json"))
+        src = swapper.ArtItem(key="k1", name="青衫", equip_type="时装")
+        dst = swapper.ArtItem(key="k2", name="飞雪", equip_type="时装")
+        rec = hist.add(
+            res, src, dst, 2, backup="obj_char_g.package.orig_bak",
+            replacements=[
+                (r"res\obj\char\g_a\g_a.xmod", "src_a"),
+                (r"res\obj\char\g_b\g_b.xmod", "src_b"),
+            ],
+            packages=["obj_char_g.package"])
+        rec2 = hist.add(
+            res, swapper.ArtItem(key="k3", name="帽子", equip_type="时装"),
+            swapper.ArtItem(key="k4", name="斗笠", equip_type="时装"),
+            2, backup="obj_weapon.package.orig_bak",
+            replacements=[
+                (r"res\obj\weapon\w_a\w_a.xmod", "src_w1"),
+                (r"res\obj\weapon\w_b\w_b.xmod", "src_w2"),
+            ],
+            packages=["obj_weapon.package"])
+
+        hist.mark_pending_for_packages(
+            res, ["obj_char_g.package"], reason="游戏更新")
+        current = hist.current_records(res)
+        assert [r.source_key for r in current] == ["k3"]
+        pending = hist.pending_records(res)
+        assert len(pending) == 1 and pending[0].source_key == "k1"
+        assert pending[0].pending_reason == "游戏更新"
+
+        # 另一条记录仍有效，可以按条目裁剪
+        dropped = hist.drop_replacements(
+            res, lambda name: name.lower().endswith(r"w_a\w_a.xmod"))
+        assert dropped == 1
+        remaining = hist.records(res)
+        assert len(remaining) == 2
+        assert len(remaining[1].replacements) == 1
+        print("history pending / drop OK")
 
 
 def test_history() -> None:
@@ -429,6 +701,7 @@ def test_restore_record() -> None:
         assert len(result.restored) == 2, result.restored
         assert result.skipped, "不存在的关联后缀条目应记入跳过"
         assert result.safety is not None and result.safety.is_file()
+        assert result.safety.name.endswith(".restore_bak")
         assert result.safety.read_bytes() != original_bytes
 
         with PckPackage.open(pkg_path) as pkg:
@@ -461,6 +734,34 @@ def test_restore_record() -> None:
         conflicts = recover.find_conflicts(shared_a, [shared_a, shared_b])
         assert len(conflicts) == 1 and conflicts[0][0].source_key == "b"
         print("restore record OK")
+
+
+def test_restore_blocks_stale() -> None:
+    """游戏更新后旧原始备份过期，按记录恢复必须拒绝。"""
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        shutil.copytree(DEMO_RES, res)
+        cat = swapper.load_catalog(res)
+        src = cat.find("青衫")
+        dst = cat.find("飞雪")
+        assert src and dst
+        batch = swapper.plan_batch(cat, [(src, dst)])
+        applied, log = swapper.apply_batch(cat, batch)
+        assert applied, log
+        plan, count = applied[0]
+        rec = SwapRecord(source_key=src.key, source_label=src.label,
+                         target_key=dst.key, target_label=dst.label,
+                         replaced=count, replacements=plan.replacements)
+        package = res / "obj_char.package"
+        package.write_bytes(package.read_bytes() + b"external-update")
+        assert backupmeta.state(package) == "stale"
+        try:
+            recover.restore_record(package, rec)
+        except recover.RecoverError as exc:
+            assert "过期" in str(exc)
+        else:
+            raise AssertionError("原始备份过期时应拒绝恢复")
+        print("stale restore blocked OK")
 
 
 def test_swap_filters() -> None:
@@ -584,6 +885,220 @@ def test_card_icon() -> None:
         print("card icon OK")
 
 
+def test_waist_ornaments() -> None:
+    """风物志腰饰：MainType=5/SubType=2 单独归类，composite 入口可解析。"""
+    assert catalog_mod.classify_card("5", "", "2") == (
+        "腰饰", "风物志", "")
+    # MainType=5 的其它部位仍归“其他”，不会混进腰饰列表。
+    assert catalog_mod.classify_card("5", "", "1") == ("其他", "", "")
+
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        waist_model = r"res\obj\part\part_waist_1_60\part_waist_1_60.xmod"
+        write_package(res / "obj_other.package", [
+            WriteEntry(waist_model, b"XVAM-WAIST"),
+            WriteEntry(
+                r"res\obj\part\part_waist_1_60\composite.ini",
+                b"[COMPOSITE]\r\n"
+                b"Model=obj\\part\\part_waist_1_60\\part_waist_1_60.xmod\r\n"),
+        ])
+        write_package(res / "gui_special.package", [
+            WriteEntry(r"res\gui\special\card\900.png", b"CARD-900"),
+        ])
+        clear_asset_index(res)
+        assert resolve_model_path(
+            res, r"obj\part\part_waist_1_60\composite", "Waist",
+        ) == waist_model
+
+        card = {
+            "900": {
+                "MainType": "5",
+                "SubType": "2",
+                "Name": "测试腰饰",
+                "MaleModelData": r"Waist,obj\part\part_waist_1_60\composite",
+                "FemaleModelData": r"Waist,obj\part\part_waist_1_60\composite",
+            },
+            "901": {
+                "MainType": "5",
+                "SubType": "1",
+                "Name": "测试手饰",
+                "MaleModelData": r"Waist,obj\part\part_waist_1_60\composite",
+                "FemaleModelData": r"Waist,obj\part\part_waist_1_60\composite",
+            },
+        }
+        items, _unresolved = catalog_mod._build_card_items(res, card, {}, {})
+        waist = next(item for item in items if item.key == "card:900")
+        hand = next(item for item in items if item.key == "card:901")
+        assert waist.category == "腰饰"
+        assert waist.subcategory == "风物志"
+        assert waist.equip_type == "风物志·腰饰"
+        assert waist.type_label == "风物志·腰饰"
+        assert waist.icon == r"res\gui\special\card\900.png"
+        assert waist.model == waist_model
+        assert hand.category == "其他"
+
+        cat = swapper.Catalog(res_dir=res, items=items, data_dir=res)
+        got = cat.filter("", category="腰饰", subcategory="风物志")
+        assert [item.key for item in got] == ["card:900"]
+        assert swapper.validate_pair(waist, waist) == ""
+        assert "同一类型" in swapper.validate_pair(waist, hand)
+
+        rec = SwapRecord(source_key=waist.key, source_label=waist.label,
+                         source_type=waist.equip_type)
+        assert rec.category == "腰饰"
+        clear_asset_index(res)
+        print("waist ornaments OK")
+
+
+def test_card_effect_xml() -> None:
+    """card<ID> 动作特效：复制、替换、删除。"""
+    xml = (
+        "<Effect>\n"
+        '\t<EffectItem Name="card649" ActionEndDelete="true">\n'
+        "\t\t<!--冰晶莲华-->\n"
+        '\t\t<SubEffect Type="0" Self="true" Point="cloth_Q22" '
+        'Model="light_move_1395" Loop="true" BeginTime="0.0" '
+        'LifeTime="-1" FollowAngle="true"/>\n'
+        "\t</EffectItem>\n"
+        "</Effect>\n"
+    )
+    assert effectplan.parse_card_effect_models(xml) == {
+        "649": ["light_move_1395"]}
+
+    copied, changed = effectplan.swap_card_effect(xml, "649", "600")
+    assert changed
+    assert 'Name="card600"' in copied
+    assert 'Name="card649"' in copied
+    assert "light_move_1395" in copied
+
+    removed, changed = effectplan.swap_card_effect(copied, "999", "600")
+    assert changed
+    assert 'Name="card600"' not in removed
+
+    same, changed = effectplan.swap_card_effect(xml, "649", "649")
+    assert not changed and same == xml
+    print("card effect xml OK")
+
+
+def test_waist_effect_swap() -> None:
+    """冰晶莲华的模型自带特效 + card649 动作特效要随腰饰换装。"""
+    xml = (
+        "<Effect>\n"
+        '\t<EffectItem Name="card649" ActionEndDelete="true">\n'
+        "\t\t<!--冰晶莲华-->\n"
+        '\t\t<SubEffect Type="0" Self="true" Point="cloth_Q22" '
+        'Model="light_move_1395" Loop="true" BeginTime="0.0" '
+        'LifeTime="-1" FollowAngle="true"/>\n'
+        "\t</EffectItem>\n"
+        "</Effect>\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        target_composite = (
+            "[COMPOSITE]\r\n"
+            "Action=obj\\part\\part_waist_1_60\\action.ini\r\n"
+            "DefaultAction=part_waist_1_60\r\n"
+            "Model=obj\\part\\part_waist_1_60\\part_waist_1_60.xmod\r\n"
+            "EffectModel=\r\n"
+        )
+        source_composite = (
+            "[COMPOSITE]\r\n"
+            "Action=obj\\part\\part_waist_2_64\\action.ini\r\n"
+            "DefaultAction=part_waist_2_64\r\n"
+            "Model=obj\\part\\part_waist_2_64\\part_waist_1_64.xmod\r\n"
+            "EffectModel=obj\\part\\part_waist_2_64\\effectmodel.ini\r\n"
+        )
+        effect_model = (
+            "[part_waist_2_64]\r\n"
+            "Type=EffectModel\r\n"
+            "File=ini\\effect\\model.ini\r\n"
+            "Name=light_move_1395\r\n"
+            "LinkPoint=Model::ZZZ01\r\n"
+        )
+        write_package(res / "obj_other.package", [
+            WriteEntry(
+                r"res\obj\part\part_waist_1_60\composite.ini",
+                target_composite.encode("latin-1")),
+            WriteEntry(
+                r"res\obj\part\part_waist_1_60\part_waist_1_60.xmod",
+                b"XVAM-TARGET"),
+            WriteEntry(
+                r"res\obj\part\part_waist_2_64\composite.ini",
+                source_composite.encode("latin-1")),
+            WriteEntry(
+                r"res\obj\part\part_waist_2_64\effectmodel.ini",
+                effect_model.encode("latin-1")),
+            WriteEntry(
+                r"res\obj\part\part_waist_2_64\part_waist_1_64.xmod",
+                b"XVAM-SOURCE"),
+        ])
+        write_package(res / "ini.package", [
+            WriteEntry(effectplan.ACTION_EFFECT_PATH, xml.encode("utf-8")),
+        ])
+        clear_asset_index(res)
+        card = {
+            "600": {
+                "MainType": "5", "SubType": "2", "Name": "目标腰饰",
+                "MaleModelData": r"Waist,obj\part\part_waist_1_60\composite",
+                "FemaleModelData": r"Waist,obj\part\part_waist_1_60\composite",
+            },
+            "649": {
+                "MainType": "5", "SubType": "2", "Name": "冰晶莲华",
+                "MaleModelData": r"Waist,obj\part\part_waist_2_64\composite",
+                "FemaleModelData": r"Waist,obj\part\part_waist_2_64\composite",
+            },
+        }
+        items, _unresolved = catalog_mod._build_card_items(
+            res, card, {}, {},
+            action_effects=effectplan.parse_card_effect_models(xml))
+        target = next(item for item in items if item.key == "card:600")
+        source = next(item for item in items if item.key == "card:649")
+        assert source.model_effect == "light_move_1395"
+        assert source.action_effects == ["light_move_1395"]
+        assert source.effect_label == "light_move_1395"
+        assert target.effect_label == ""
+
+        cat = swapper.Catalog(res_dir=res, items=items, data_dir=res)
+        plan = swapper.plan_swap(cat, target, source)
+        target_composite_key = (
+            r"res\obj\part\part_waist_1_60\composite.ini").lower()
+        assert target_composite_key in plan.payloads
+        text = plan.payloads[target_composite_key].decode("latin-1")
+        assert ("EffectModel=obj\\part\\part_waist_1_60\\effectmodel.ini"
+                in text)
+        added = {dst.lower() for _pkg, dst, _src, _data in plan.additions}
+        assert r"res\obj\part\part_waist_1_60\effectmodel.ini" in added
+        effect_key = effectplan.ACTION_EFFECT_PATH.lower()
+        assert effect_key in plan.payloads
+        effect_text = plan.payloads[effect_key].decode("utf-8")
+        assert 'Name="card600"' in effect_text
+        assert "light_move_1395" in effect_text
+        assert any(pkg.name == "ini.package" for pkg in plan.packages)
+
+        # 同一批不能有多个目标同时改写 actioneffect.xml，否则后一份会覆盖前一份。
+        second = swapper.ArtItem(
+            key="card:601", name="第二个腰饰", qname="601",
+            category="腰饰", subcategory="风物志",
+            parts=[swapper.ModelPart("Waist", target.male_model,
+                                     target.female_model)])
+        conflict = swapper.plan_batch(cat, [(target, source), (second, source)])
+        assert conflict.conflicts
+        assert "动作特效" in conflict.conflicts[0]
+
+        reverse = swapper.plan_swap(cat, source, target)
+        source_composite_key = (
+            r"res\obj\part\part_waist_2_64\composite.ini").lower()
+        reverse_text = reverse.payloads[source_composite_key].decode("latin-1")
+        assert "EffectModel=\r\n" in reverse_text
+        reverse_effect = reverse.payloads[effect_key].decode("utf-8")
+        assert 'Name="card649"' not in reverse_effect
+        assert 'Name="card600"' not in reverse_effect
+        clear_asset_index(res)
+        print("waist effect swap OK")
+
+
 def test_identity_whitelist() -> None:
     """attire_origin.ini 白名单：只保留当前可用身份装，并覆盖分类。"""
     text = (
@@ -620,6 +1135,107 @@ def test_identity_whitelist() -> None:
     print("identity whitelist OK")
 
 
+def test_identity_grouping() -> None:
+    """身份装二级分组：段名 -> 门派名，星垂城三套补进宗派。"""
+    attire = (
+        "[school_shaolin]\n"
+        "k=1\n"
+        "r=shaolin01\n"
+        "[school_junzi]\n"
+        "k=1\n"
+        "r=junzi01\n"
+        "[newschool_gumu]\n"
+        "k=3\n"
+        "r=gumu01\n"
+    )
+    sections = catalog_mod.parse_r_sections(attire)
+    meta = catalog_mod.parse_ini(attire)
+    labels = {
+        "school_shaolin": "少林",
+        "school_junzi": "君子堂",
+        "school_junzitang": "君子堂",
+        "newschool_gumu": "西山古墓",
+    }
+    rules = catalog_mod.build_identity_rules(sections, meta, labels)
+    assert rules["school_shaolin"].subgroup == "少林"
+    assert rules["junzi01"].subgroup == "君子堂"
+    assert rules["newschool_gumu"].group == "隐世"
+
+    fashion = catalog_mod.parse_r_sections(
+        "[school_shaolin]\n"
+        "r=newsl01\n"
+        "r=newsl02\n"
+        "r=newsl03\n"
+        "r=newsl10\n"
+        "r=shaolin01\n"
+        "[school_junzitang]\n"
+        "r=newjz01\n"
+        "r=newjz02\n"
+        "r=newjz03\n"
+    )
+    added = catalog_mod.add_star_city_rules(rules, fashion, labels)
+    assert set(added) == {
+        "newsl01", "newsl02", "newsl03",
+        "newjz01", "newjz02", "newjz03",
+    }
+    assert rules["newsl01"].subgroup == "少林"
+    assert rules["newjz02"].subgroup == "君子堂"
+    assert rules["newjz02"].order == rules["school_junzi"].order
+    assert "newsl10" not in rules
+    assert catalog_mod._star_city_display_name("newsl01") == "星垂城低级弟子"
+    assert catalog_mod._star_city_display_name("newwd03") == "星垂城高级弟子"
+    assert catalog_mod._star_city_display_name("newsl10") == ""
+
+    item = catalog_mod.ArtItem(
+        key="newsl01", name="星垂城低级弟子", category="服装",
+        subcategory="身份装", identity_group="宗派")
+    kept, hidden = catalog_mod.filter_identity_items([item], rules)
+    assert hidden == 0 and kept == [item]
+    assert item.identity_subgroup == "少林"
+    assert item.identity_order == rules["newsl01"].order
+
+    # 界面排序：同一门派连续，三档按 低->中->高。
+    items = [
+        catalog_mod.ArtItem(key="wd2", name="星垂城中级弟子", category="服装",
+                            subcategory="身份装", identity_group="宗派",
+                            identity_subgroup="武当", identity_order=1,
+                            identity_tier=2),
+        catalog_mod.ArtItem(key="sl1", name="星垂城低级弟子", category="服装",
+                            subcategory="身份装", identity_group="宗派",
+                            identity_subgroup="少林", identity_order=0,
+                            identity_tier=1),
+        catalog_mod.ArtItem(key="sl3", name="星垂城高级弟子", category="服装",
+                            subcategory="身份装", identity_group="宗派",
+                            identity_subgroup="少林", identity_order=0,
+                            identity_tier=3),
+        catalog_mod.ArtItem(key="sl2", name="星垂城中级弟子", category="服装",
+                            subcategory="身份装", identity_group="宗派",
+                            identity_subgroup="少林", identity_order=0,
+                            identity_tier=2),
+    ]
+    cat = swapper.Catalog(
+        res_dir=Path("."), data_dir=Path("."), items=items)
+    got = cat.filter("", category="服装", subcategory="身份装")
+    assert [it.key for it in got] == ["sl1", "sl2", "sl3", "wd2"]
+    assert got[0].type_label == "身份装·宗派·少林"
+    print("identity grouping OK")
+
+
+def test_cache_cleanup() -> None:
+    """清理缓存只删除缓存目录，返回删除数量与释放空间。"""
+    from ly.core.cache import cache_stats, clear_cache, cache_root
+
+    root = cache_root()
+    assert root.is_dir()
+    assert any(root.rglob("*.cache")), "前面的测试应已经写入缓存"
+    files, size = cache_stats()
+    assert files > 0 and size > 0
+    removed, freed = clear_cache()
+    assert removed > 0 and freed > 0
+    assert not any(root.rglob("*")), "清理后缓存目录应为空"
+    print("cache cleanup OK")
+
+
 def test_validate_res_dir() -> None:
     """早期校验要明确报出缺少哪个包，而不是只给一条笼统警告。"""
     errors, warnings = swapper.validate_res_dir(DEMO_RES)
@@ -651,26 +1267,68 @@ def test_gameproc() -> None:
     print("gameproc OK")
 
 
+def test_changelog() -> None:
+    """更新日志数据、版本号与根目录 CHANGELOG.md 必须一致。"""
+    import importlib.util
+
+    from ly.changelog import RELEASES
+    from ly.version import APP_VERSION
+
+    assert RELEASES, "更新日志不能为空"
+    assert RELEASES[0].version == APP_VERSION, (RELEASES[0].version, APP_VERSION)
+    for release in RELEASES:
+        assert release.version and release.date, release
+        assert release.sections, f"{release.version} 没有任何条目"
+        for title, items in release.sections:
+            assert title and items, (release.version, title)
+
+    spec = importlib.util.spec_from_file_location(
+        "make_changelog", ROOT / "tools" / "make_changelog.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    generated = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert generated == mod.render(), "CHANGELOG.md 已过期，请运行 tools/make_changelog.py"
+    print("changelog OK")
+
+
 def main() -> None:
     if not DEMO_RES.exists():
         raise SystemExit("请先运行 python tools/make_demo.py")
     test_dds()
     test_dds_odd_size()
+    test_dds_preview()
+    test_index_cache_and_direct_read()
+    test_catalog_cache()
     test_swap()
     test_batch_swap()
     test_model_role_mapping()
+    test_cross_named_textures()
+    test_identity_all_parts()
     test_shared_dir_parts()
     test_xmod_additions_and_restore()
     test_restore_in_res()
     test_batch_conflict()
     test_backup()
+    test_restore_groups_and_safety()
+    test_backupmeta_stale_and_rebase()
     test_history()
+    test_history_pending_and_drop()
     test_restore_record()
+    test_restore_blocks_stale()
     test_swap_filters()
     test_card_icon()
+    test_waist_ornaments()
+    test_card_effect_xml()
+    test_waist_effect_swap()
     test_identity_whitelist()
+    test_identity_grouping()
+    test_cache_cleanup()
     test_validate_res_dir()
     test_gameproc()
+    test_changelog()
+    shutil.rmtree(_CACHE_TMP, ignore_errors=True)
+    shutil.rmtree(_META_TMP, ignore_errors=True)
     print("ALL FEATURE TESTS PASSED")
 
 

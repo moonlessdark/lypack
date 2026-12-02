@@ -506,43 +506,10 @@ class PreviewPane(tk.Frame):
 
 
 def preview_from_bytes(data: bytes, theme: Theme | None = None):
-    """把内存中的图片数据写入临时文件并生成预览。"""
-    import hashlib
-    import struct
-    import tempfile
-    from ..core.imaging import Preview
+    """把内存中的图片数据生成预览（DDS 优先走 Pillow，统一缓存在 AppData）。"""
+    from ..core.imaging import build_preview_bytes
 
-    d = Path(tempfile.gettempdir()) / "lypack_preview"
-    if data[:4] == b"DDS ":
-        try:
-            from ..core.dds import decode_dds, downscale_rgba
-            digest = hashlib.blake2b(data, digest_size=10).hexdigest()
-            d.mkdir(parents=True, exist_ok=True)
-            out = d / f"mem_v2_{digest}.png"
-            if len(data) >= 20 and out.is_file():
-                h, w = struct.unpack_from("<II", data, 12)
-                return Preview(out, w, h)
-            w, h, rgba = decode_dds(data)
-            nw, nh, small = downscale_rgba(w, h, rgba, 700, 500)
-            from ..core.imaging import _rgba_to_rgb, write_png  # noqa
-            rgb = _rgba_to_rgb(nw, nh, small)
-            write_png(out, nw, nh, rgb)
-            return Preview(out, w, h)
-        except Exception as exc:  # noqa: BLE001
-            return Preview(None, error=f"无法预览：{exc}")
-
-    # 其它格式：落盘后交给 imaging
-    from ..core.imaging import build_preview
-    try:
-        suffix = _guess_suffix(data)
-        d.mkdir(parents=True, exist_ok=True)
-        digest = hashlib.blake2b(data, digest_size=10).hexdigest()
-        name = d / f"raw_v2_{digest}{suffix}"
-        if not name.is_file():
-            name.write_bytes(data)
-        return build_preview(name)
-    except Exception as exc:  # noqa: BLE001
-        return Preview(None, error=f"无法识别图片：{exc}")
+    return build_preview_bytes(data)
 
 
 def fit_photo(path: str | Path, max_w: int, max_h: int,
@@ -632,12 +599,17 @@ class StatusBar(tk.Frame):
         self.extra = tk.Label(bar, text="", bg=c["surface"],
                               fg=c["muted"], font=theme.font_small, anchor="e")
         self.extra.pack(side="right", padx=px(14))
+        # 进度条本身不能显示文字，单独放一个百分比标签；固定宽度避免
+        # “0%”到“100%”时右侧内容左右跳动。
+        self.percent = tk.Label(bar, text="", bg=c["surface"], fg=c["muted"],
+                                font=theme.font_small, width=5, anchor="e")
         self.progress = ttk.Progressbar(bar, mode="determinate", length=px(180),
                                         style="Horizontal.TProgressbar")
         self.cancel_btn = RoundButton(bar, theme, "取消", variant="ghost",
                                       command=self._on_cancel)
         self._cancel_cb = None
         self._progress_visible = False
+        self._mode = "determinate"
 
     def set_message(self, text: str) -> None:
         self.msg.configure(text=text)
@@ -645,26 +617,59 @@ class StatusBar(tk.Frame):
     def set_extra(self, text: str) -> None:
         self.extra.configure(text=text)
 
+    def _set_mode(self, mode: str) -> None:
+        """切换确定进度 / 不确定进度（流动动画）。
+
+        保存、解包的后半段只有一次长时间的磁盘拷贝，无法给出细粒度百分比；
+        这时切到 indeterminate，让进度条持续流动，用户能看出程序还在工作。
+        """
+        if self._mode == mode:
+            return
+        self.progress.stop()
+        if mode == "indeterminate":
+            self.progress.configure(mode="indeterminate", maximum=100, value=0)
+            self.progress.start(18)
+        else:
+            self.progress.configure(mode="determinate")
+        self._mode = mode
+
     def start_progress(self, cancel_cb=None) -> None:
         self._cancel_cb = cancel_cb
         if not self._progress_visible:
-            self.progress.pack(in_=self._bar, side="right", padx=(0, self.theme.px(8)))
+            # pack 顺序：百分比紧跟在进度条右侧。
+            self.percent.pack(in_=self._bar, side="right",
+                              padx=(0, self.theme.px(4)))
+            self.progress.pack(in_=self._bar, side="right",
+                               padx=(0, self.theme.px(4)))
             if cancel_cb:
                 self.cancel_btn.pack(in_=self._bar, side="right",
                                      padx=(0, self.theme.px(10)))
             self._progress_visible = True
+        self._set_mode("determinate")
         self.progress.configure(value=0, maximum=100)
+        self.percent.configure(text="0%")
 
     def update_progress(self, done: int | None, total: int | None, message: str = "") -> None:
-        if total:
-            self.progress.configure(maximum=total, value=done or 0)
         if message:
             short = message if len(message) <= 70 else message[:67] + "..."
             self.msg.configure(text=short)
+        if done is None or total is None or total <= 0:
+            # 无法量化当前阶段：改用流动动画，避免进度条停在 0% / 100%。
+            self._set_mode("indeterminate")
+            self.percent.configure(text="…")
+            return
+        self._set_mode("determinate")
+        value = max(0, min(done or 0, total))
+        self.progress.configure(maximum=total, value=value)
+        self.percent.configure(text=f"{round(value * 100 / max(1, total))}%")
 
     def stop_progress(self, message: str | None = None) -> None:
         if self._progress_visible:
+            self.progress.stop()
+            self.progress.configure(mode="determinate", value=0)
+            self._mode = "determinate"
             self.progress.pack_forget()
+            self.percent.pack_forget()
             self.cancel_btn.pack_forget()
             self._progress_visible = False
         self._cancel_cb = None

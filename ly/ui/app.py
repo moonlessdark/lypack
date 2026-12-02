@@ -8,6 +8,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
 
+from ..changelog import RELEASES
 from ..core.config import Config
 from ..version import APP_NAME, APP_VERSION, BUILD_INFO
 from .archive_tab import ArchiveTab
@@ -72,13 +73,17 @@ class App(_BaseTk):
         titles.pack(side="left", pady=px(18))
         tk.Label(titles, text=APP_NAME, bg=c["surface"], fg=c["ink"],
                  font=self.theme.font_title, anchor="w").pack(anchor="w")
-        tk.Label(titles, text="九阴真经资源包解包 / 打包 / 换装工具",
+        tk.Label(titles, text="九阴真经资源包解包 / 打包 / 换装工具 (Python重构版)",
                  bg=c["surface"], fg=c["muted"], font=self.theme.font_subtitle,
                  anchor="w").pack(anchor="w", pady=(2, 0))
 
         right = tk.Frame(header, bg=c["surface"])
         right.pack(side="right", padx=px(20))
 
+        RoundButton(right, self.theme, "清理缓存", variant="ghost",
+                    command=self._clear_cache).pack(side="left", padx=(0, px(16)))
+        RoundButton(right, self.theme, "更新日志", variant="ghost",
+                    command=self._show_changelog).pack(side="left", padx=(0, px(16)))
         RoundButton(right, self.theme, "使用说明", variant="ghost",
                     command=self._show_help).pack(side="left", padx=(0, px(16)))
 
@@ -288,6 +293,62 @@ class App(_BaseTk):
         self.notebook.select(self.archive)
         self.archive.search_entry.focus_set()
 
+    def _clear_cache(self) -> None:
+        """清理 %LOCALAPPDATA%\\LYPackTool 下的索引 / 目录 / 预览缓存。"""
+        from ..core.cache import cache_root, cache_stats, clear_cache
+        from ..core.pck import human_size
+
+        from ..core.backupmeta import meta_path
+
+        files, size = cache_stats()
+        root = cache_root()
+        meta = meta_path()
+        if meta.is_file():
+            try:
+                meta_text = (f"{meta}\n"
+                             f"（约 {human_size(meta.stat().st_size)}，"
+                             "不会被清理）")
+            except OSError:
+                meta_text = f"{meta}\n（不会被清理）"
+        else:
+            meta_text = f"{meta}\n（尚未生成，不会被清理）"
+        if files <= 0:
+            messagebox.showinfo(
+                "清理缓存",
+                f"当前没有缓存文件。\n\n缓存目录：\n{root}\n\n"
+                f"备份元数据：\n{meta_text}",
+                parent=self)
+            return
+        if not messagebox.askyesno(
+                "清理缓存",
+                f"缓存目录：\n{root}\n\n"
+                f"共 {files} 个文件，约 {human_size(size)}。\n"
+                "清理后下次打开资源包会重新建立索引，首次加载会稍慢。\n\n"
+                f"备份元数据：\n{meta_text}\n\n"
+                "不会删除配置、备份、元数据或游戏资源，是否继续？",
+                parent=self):
+            return
+        removed, freed = clear_cache()
+        # 内存里的路径索引也一起释放，下次按当前磁盘状态重建。
+        try:
+            from ..core.respaths import clear_asset_index
+            clear_asset_index()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if getattr(self.archive, "pkg", None):
+                self.archive._preview_cache.clear()
+        except Exception:  # noqa: BLE001
+            pass
+        self.status.set_message(
+            f"已清理缓存：{removed} 个文件，释放 {human_size(freed)}")
+        messagebox.showinfo(
+            "清理完成",
+            f"已删除 {removed} 个缓存文件，释放约 {human_size(freed)}。\n\n"
+            f"缓存目录：\n{root}\n\n"
+            f"备份元数据保留在：\n{meta}",
+            parent=self)
+
     def _show_help(self) -> None:
         messagebox.showinfo(
             "使用说明",
@@ -300,13 +361,108 @@ class App(_BaseTk):
             "一键换装\n"
             "1. 选择游戏 res 目录并“加载数据”；\n"
             "2. 左右两侧分别选择当前装备和想替换成的装备；\n"
-            "3. 点击“确认修改”，工具会修改 obj_char.package 并自动备份；\n"
-            "   第一次修改会创建原始备份，之后默认保留最近 5 份快照；\n"
+            "3. 点击“确认修改”，工具会修改模型所在的资源包"
+            "（obj_char_b / obj_char_g / obj_weapon / 坐骑包等）；\n"
+            "   第一次修改某个包时会生成 <包名>.orig_bak 原始备份，"
+            "之后不再为每次应用复制整包；\n"
             "4. 已替换的装备会记录在“替换记录”抽屉中，可定位或清空；\n"
-            "5. “改回原来”会打开还原点列表，可选择原始备份或任意快照；\n"
-            "6. “替换记录”里的“恢复这一项”只把该装备的条目从原始备份恢复，\n"
-            "   同批其他修改保持不变。",
+            "5. “改回原来”现在叫“恢复到最初状态”，只列原始备份，"
+            "按服装男 / 服装女 / 武器 / 坐骑归类；\n"
+            "6. 恢复前会覆盖保存一份 <包名>.restore_bak 安全快照，"
+            "用于撤销最近一次还原；恢复成功后对应换装记录会同步删除；\n"
+            "7. “替换记录”里的“恢复这一项”只把该装备的条目从原始备份恢复，"
+            "同批其他修改保持不变。\n\n"
+            "游戏更新\n"
+            "工具会在 %APPDATA%\\LYPackTool\\backup_meta.json 记录原始备份指纹。\n"
+            "检测到游戏更新后，需先“重建原始基线”，旧换装记录会变成"
+            "“待重新应用”，可在替换记录里重新应用。\n\n"
+            "缓存\n"
+            "%LOCALAPPDATA%\\LYPackTool\\cache 保存资源索引、装备目录和预览图，\n"
+            "页头“清理缓存”可一键删除；不会影响配置、备份、元数据或游戏资源。",
             parent=self)
+
+    def _show_changelog(self) -> None:
+        """打开版本更新日志窗口。
+
+        内容只从 ``ly.changelog.RELEASES`` 读取，界面里不硬编码版本历史。
+        """
+        existing = getattr(self, "_changelog_win", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.deiconify()
+                    existing.lift()
+                    existing.focus_set()
+                    return
+            except tk.TclError:
+                pass
+
+        c = self.theme.colors
+        px = self.theme.px
+        win = tk.Toplevel(self)
+        self._changelog_win = win
+        win.title(f"更新日志 · {APP_NAME}")
+        win.configure(bg=c["bg"])
+        win.transient(self)
+        win.minsize(px(560), px(420))
+
+        self.update_idletasks()
+        width, height = px(760), px(600)
+        x = self.winfo_rootx() + max(0, (self.winfo_width() - width) // 2)
+        y = self.winfo_rooty() + max(0, (self.winfo_height() - height) // 2)
+        win.geometry(f"{width}x{height}+{x}+{y}")
+
+        def close() -> None:
+            self._changelog_win = None
+            win.destroy()
+
+        win.protocol("WM_DELETE_WINDOW", close)
+        win.bind("<Escape>", lambda _e: close())
+
+        card = tk.Frame(win, bg=c["surface"], highlightthickness=1,
+                        highlightbackground=c["border"])
+        card.pack(fill="both", expand=True, padx=px(14), pady=px(14))
+        pad = tk.Frame(card, bg=c["surface"])
+        pad.pack(fill="both", expand=True, padx=px(22), pady=px(18))
+
+        tk.Label(pad, text="更新日志", bg=c["surface"], fg=c["ink"],
+                 font=self.theme.font_title, anchor="w").pack(fill="x")
+        tk.Label(pad, text=f"当前版本 v{APP_VERSION} · {BUILD_INFO}",
+                 bg=c["surface"], fg=c["muted"], font=self.theme.font_small,
+                 anchor="w").pack(fill="x", pady=(px(2), px(10)))
+
+        footer = tk.Frame(pad, bg=c["surface"])
+        footer.pack(side="bottom", fill="x", pady=(px(10), 0))
+        RoundButton(footer, self.theme, "关闭", variant="primary",
+                    command=close).pack(side="right")
+
+        body = tk.Frame(pad, bg=c["surface"])
+        body.pack(fill="both", expand=True)
+        text = tk.Text(body, bd=0, highlightthickness=0, bg=c["surface"],
+                       fg=c["ink_soft"], font=(FONT_FAMILY, 10),
+                       wrap="word", spacing1=px(2), spacing3=px(2))
+        scroll = ttk.Scrollbar(body, orient="vertical", command=text.yview)
+        text.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        text.pack(side="left", fill="both", expand=True)
+
+        text.tag_configure("ver", font=(FONT_FAMILY, 12, "bold"),
+                           foreground=c["accent"], spacing1=px(6), spacing3=px(2))
+        text.tag_configure("date", foreground=c["muted"],
+                           font=self.theme.font_small)
+        text.tag_configure("sec", font=(FONT_FAMILY, 10, "bold"),
+                           foreground=c["ink"], spacing1=px(8), spacing3=px(3))
+        text.tag_configure("item", lmargin1=px(16), lmargin2=px(16), spacing3=px(3))
+
+        for release in RELEASES:
+            text.insert("end", f"v{release.version}", "ver")
+            text.insert("end", f"    {release.date}\n", "date")
+            for title, items in release.sections:
+                text.insert("end", title + "\n", "sec")
+                for item in items:
+                    text.insert("end", "· " + item + "\n", "item")
+            text.insert("end", "\n")
+        text.configure(state="disabled")
 
     def _on_close(self) -> None:
         try:

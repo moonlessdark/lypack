@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import backup as backup_util
+from . import backupmeta
 from .history import SwapRecord
 from .pck import PckPackage, WriteEntry, rewrite_package
 from .respaths import clear_asset_index, find_asset_exact
@@ -127,6 +128,10 @@ def _restore_package(
         raise RecoverError(
             f"未找到原始备份 {source.name}，无法按记录恢复。\n"
             "请使用“改回原来”选择还原点，或先确认原始备份没有被删除。")
+    if backupmeta.state(package) == "stale":
+        raise RecoverError(
+            f"{package.name} 已被游戏更新或外部工具修改，原始备份已经过期。\n"
+            "请先在“改回原来”里以当前包重建原始基线，再进行恢复。")
 
     if not names:
         raise RecoverError("这条换装记录没有可恢复的包内条目。")
@@ -172,7 +177,7 @@ def _restore_package(
         if not restored:
             raise RecoverError("这些条目在当前包和原始备份中都不存在，无需恢复。")
 
-        safety = backup_util.create_snapshot(package)
+        safety = backup_util.create_safety(package)
         if safety is not None and on_snapshot is not None:
             on_snapshot(safety)
 
@@ -181,14 +186,14 @@ def _restore_package(
         rewrite_package(current, restore_map, additions=added,
                         remove_names=remove_names, level=level,
                         progress=progress, should_cancel=should_cancel,
+                        stage=getattr(progress, "stage", None),
                         before_replace=current.close)
+        backupmeta.record_written(package)
     finally:
         original.close()
         current.close()
 
     clear_asset_index(package.parent)
-    if safety is not None:
-        backup_util.prune_snapshots(package, backup_keep, protect=safety)
 
     return RestoreResult(source=source, safety=safety,
                          restored=restored, skipped=skipped, sources=[source])
@@ -234,6 +239,12 @@ def restore_record_in_res(
         listed = "\n".join(f"  · {pkg.name}.orig_bak" for pkg in missing[:5])
         raise RecoverError(
             f"缺少原始备份，已停止恢复（未写入任何内容）：\n{listed}")
+    stale = [pkg for pkg in groups if backupmeta.state(pkg) == "stale"]
+    if stale:
+        listed = "\n".join(f"  · {pkg.name}" for pkg in stale[:5])
+        raise RecoverError(
+            f"以下资源包已被游戏更新或外部工具修改，原始备份已过期：\n{listed}\n"
+            "请先在“改回原来”里重建原始基线。")
 
     results = [
         _restore_package(pkg, record, group_names,

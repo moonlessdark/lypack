@@ -164,6 +164,32 @@ def test_lazy_loader_and_replace(tmp: Path) -> None:
     print("lazy loader + in-place replace OK")
 
 
+def test_progress_stages(tmp: Path) -> None:
+    """保存 / 解包要在长时间 IO 阶段给出 stage，供界面切换成流动进度。"""
+    pkg_path = tmp / "stage.package"
+    entries = make_entries()
+    stages: list[str] = []
+    events: list[tuple[int, int]] = []
+
+    def on_progress(done: int, total: int, _message: str) -> None:
+        events.append((done, total))
+
+    write_package(pkg_path, entries, progress=on_progress, stage=stages.append)
+    assert events and all(0 <= d <= t for d, t in events)
+    assert events[-1] == (len(entries), len(entries))
+    assert any("索引" in s for s in stages), stages
+
+    out = tmp / "stage.package.files"
+    stages2: list[str] = []
+    events2: list[tuple[int, int]] = []
+    extract_all(PckPackage.open(pkg_path), out,
+                progress=lambda d, t, _m: events2.append((d, t)),
+                stage=stages2.append)
+    assert events2 and events2[-1] == (len(entries), len(entries))
+    assert stages2 and "备份" in stages2[-1], stages2
+    print("progress stages OK")
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -172,6 +198,7 @@ def main() -> None:
         test_rewrite_package(tmp)
         test_compression_smaller(tmp)
         test_lazy_loader_and_replace(tmp)
+        test_progress_stages(tmp)
     print("ALL TESTS PASSED")
 
 
