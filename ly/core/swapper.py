@@ -16,10 +16,10 @@ from pathlib import Path
 from typing import Callable
 
 from .catalog import (
+    CATEGORY_ACCESSORY,
     CATEGORY_CLOTHING,
     CATEGORY_MOUNT,
     CATEGORY_OTHER,
-    CATEGORY_WAIST,
     CATEGORY_WEAPON,
     DATA_FILES,
     DATA_PACKAGE_HINTS,
@@ -55,6 +55,13 @@ from .respaths import (
     norm_rel,
     read_asset,
 )
+
+# 卡牌特效移植方式：
+# - card：连 actioneffect.xml 的 card<ID> 一起改写，需要游戏内启用对应外观武技；
+# - persistent：只写模型自带的 EffectModel，不依赖武技书，但特效常驻、仅本机可见。
+EFFECT_MODE_CARD = "card"
+EFFECT_MODE_PERSISTENT = "persistent"
+
 
 # --------------------------------------------------------------------------- #
 # 执行替换
@@ -192,7 +199,7 @@ def validate_pair(original: ArtItem, target: ArtItem,
     - 服装必须支持当前选择的性别。
     """
     if original.category != target.category:
-        return "只能替换同一类型：服装→服装、武器→武器、坐骑→坐骑。"
+        return "只能替换同一类型：服装→服装、武器→武器、坐骑→坐骑、饰品→饰品。"
     if original.category == CATEGORY_CLOTHING:
         if original.subcategory != target.subcategory:
             return ("身份装与风物志服装结构不同，不能互相替换。\n"
@@ -204,16 +211,20 @@ def validate_pair(original: ArtItem, target: ArtItem,
                     return (f"「{item.label}」不支持{_gender_label(gender)}性外观，"
                             "只能替换相同性别的服装。")
     elif original.category == CATEGORY_WEAPON:
-        if original.weapon_type != target.weapon_type:
-            left = original.weapon_type or "未知武器"
-            right = target.weapon_type or "未知武器"
+        if original.detail_type != target.detail_type:
+            left = original.detail_type or "未知武器"
+            right = target.detail_type or "未知武器"
             return f"武器类型不同：{left} 不能替换 {right}。"
     elif original.category == CATEGORY_MOUNT:
         if original.subcategory != target.subcategory:
             return "坐骑只支持战马之间替换。"
-    elif original.category == CATEGORY_WAIST:
+    elif original.category == CATEGORY_ACCESSORY:
         if original.subcategory != target.subcategory:
-            return "腰饰只支持风物志腰饰之间替换。"
+            return "饰品只支持风物志饰品之间替换。"
+        if original.detail_type != target.detail_type:
+            left = original.detail_type or "未知部位"
+            right = target.detail_type or "未知部位"
+            return f"饰品部位不同：{left} 不能替换 {right}。"
     elif original.category != CATEGORY_OTHER:
         return "当前分类不支持换装。"
     # 分类 / 性别 / 武器类型都通过后，再确认两边真的有可替换的模型。
@@ -253,8 +264,16 @@ def _plan_action_effect(
 
 def plan_swap(catalog: Catalog, original: ArtItem, target: ArtItem,
               *, gender: str | None = None,
-              part_scope: str = "all") -> SwapPlan:
-    """计算把 original 的外观替换为 target 所需的条目映射。"""
+              part_scope: str = "all",
+              effect_mode: str = EFFECT_MODE_CARD) -> SwapPlan:
+    """计算把 original 的外观替换为 target 所需的条目映射。
+
+    ``effect_mode`` 只影响卡牌动作特效（``actioneffect.xml``）：
+    - ``card``：保持旧行为，把 ``card<来源ID>`` 复制成 ``card<目标ID>``；
+      需要游戏内启用对应外观武技才会播放。
+    - ``persistent``：不改动作特效，只保留模型自带的 ``EffectModel``；
+      穿上饰品就会显示，不依赖武技书，但特效常驻、不跟战斗动作走。
+    """
     res = catalog.res_dir
     chosen = _pick_gender(original, target, gender)
     scope = (part_scope
@@ -300,13 +319,16 @@ def plan_swap(catalog: Catalog, original: ArtItem, target: ArtItem,
                     packages.append(dest_pkg)
 
     # 卡牌附带的动作特效（如冰晶莲华的 card649）跟外观一起换走。
-    effect = _plan_action_effect(res, original, target)
-    if effect is not None:
-        effect_path, effect_data, effect_pkg = effect
-        replacements.append((effect_path, f"card-effect:{target.qname}"))
-        payloads[norm_rel(effect_path)] = effect_data
-        if effect_pkg not in packages:
-            packages.append(effect_pkg)
+    # “常驻饰品”模式刻意跳过这一步：actioneffect.xml 的 card<ID> 依赖
+    # 游戏内启用外观武技，跳过它才能不依赖武技书，只保留模型自带 EffectModel。
+    if effect_mode != EFFECT_MODE_PERSISTENT:
+        effect = _plan_action_effect(res, original, target)
+        if effect is not None:
+            effect_path, effect_data, effect_pkg = effect
+            replacements.append((effect_path, f"card-effect:{target.qname}"))
+            payloads[norm_rel(effect_path)] = effect_data
+            if effect_pkg not in packages:
+                packages.append(effect_pkg)
 
     seen: set[str] = set()
     deduped: list[tuple[str, str]] = []
@@ -339,6 +361,7 @@ def plan_batch(
     *,
     gender: str | None = None,
     part_scope: str = "all",
+    effect_mode: str = EFFECT_MODE_CARD,
 ) -> BatchPlan:
     """合并多组替换，并检查目标条目冲突。"""
     accepted: list[SwapPlan] = []
@@ -351,7 +374,7 @@ def plan_batch(
             conflicts.append(f"「{original.label} → {target.label}」{error}")
             continue
         plan = plan_swap(catalog, original, target, gender=gender,
-                         part_scope=part_scope)
+                         part_scope=part_scope, effect_mode=effect_mode)
         claims: dict[str, str] = {}
         conflict = ""
         for dst, src in plan.replacements:

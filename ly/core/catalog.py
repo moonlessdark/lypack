@@ -93,21 +93,22 @@ _CARD_TYPE_LABELS = {
 CATEGORY_CLOTHING = "服装"
 CATEGORY_WEAPON = "武器"
 CATEGORY_MOUNT = "坐骑"
-CATEGORY_WAIST = "腰饰"
+CATEGORY_ACCESSORY = "饰品"
 CATEGORY_OTHER = "其他"
 
 SUB_IDENTITY = "身份装"
 SUB_CARD_CLOTHING = "风物志·服装"
 SUB_CARD_WEAPON = "风物志·武器"
-SUB_CARD_WAIST = "风物志"
+SUB_CARD_ACCESSORY = "风物志"
 SUB_MOUNT = "战马"
 
 # card.ini 的 MainType=5 是“挂件”，实际部位由 SubType 区分。
-# 当前只把 SubType=2（腰部）单独开放为“腰饰”，其余部位暂不纳入换装。
+# 五个部位都归入“饰品 -> 风物志”，由“细分”再次筛选。
+ACCESSORY_PARTS = ("手部", "腰部", "背部", "披风", "面具")
 _CARD_SUBTYPE_LABELS = {
-    "1": "手饰",
-    "2": "腰饰",
-    "3": "背饰",
+    "1": "手部",
+    "2": "腰部",
+    "3": "背部",
     "4": "披风",
     "5": "面具",
 }
@@ -409,7 +410,7 @@ def classify_equipment(equip_type: str, *names: str) -> tuple[str, str, str]:
 
 def classify_card(main_type: str, item_type: str,
                   subtype: str) -> tuple[str, str, str]:
-    """返回风物志条目的 (大类, 子类, 武器类型)。"""
+    """返回风物志条目的 (大类, 子类, 细分)；细分为武器类型或饰品部位。"""
     main = (main_type or "").strip()
     if main == "1":
         weapon = (WEAPON_TYPE_BY_ITEMTYPE.get((item_type or "").strip())
@@ -419,8 +420,10 @@ def classify_card(main_type: str, item_type: str,
         return CATEGORY_CLOTHING, SUB_CARD_CLOTHING, ""
     if main == "3":
         return CATEGORY_MOUNT, SUB_MOUNT, ""
-    if main == "5" and (subtype or "").strip() == "2":
-        return CATEGORY_WAIST, SUB_CARD_WAIST, ""
+    if main == "5":
+        part = _CARD_SUBTYPE_LABELS.get((subtype or "").strip(), "")
+        if part:
+            return CATEGORY_ACCESSORY, SUB_CARD_ACCESSORY, part
     return CATEGORY_OTHER, "", ""
 
 
@@ -451,14 +454,14 @@ class ArtItem:
     female_icon: str = ""
     parts: list[ModelPart] = field(default_factory=list)
     # 换装筛选字段：category 决定“类型”，subcategory 决定“身份装/风物志”，
-    # identity_group 与 weapon_type 分别承载身份装归属和武器细分。
+    # identity_group 承载身份装归属，detail_type 承载“细分”（武器类型 / 饰品部位）。
     category: str = ""
     subcategory: str = ""
     identity_group: str = ""
     identity_subgroup: str = ""
     identity_order: int = 0
     identity_tier: int = 0
-    weapon_type: str = ""
+    detail_type: str = ""
     # 卡牌附带的额外特效：模型自带的 EffectModel 与 actioneffect.xml 的
     # card<段号> 动作特效（例如冰晶莲华的 light_move_1395 莲花）。
     model_effect: str = ""
@@ -496,7 +499,7 @@ class ArtItem:
             (self.name, self.key, self.model, self.icon,
              self.category, self.subcategory,
              self.identity_group, self.identity_subgroup,
-             self.weapon_type, self.effect_label)).lower()
+             self.detail_type, self.effect_label)).lower()
 
     def matches(self, text: str) -> bool:
         return text in self._search
@@ -520,10 +523,9 @@ class ArtItem:
             if self.identity_subgroup:
                 label += f"·{self.identity_subgroup}"
             return label
-        if self.category == CATEGORY_WEAPON and self.weapon_type:
-            return f"风物志·{self.weapon_type}"
-        if self.category == CATEGORY_WAIST:
-            return f"风物志·{CATEGORY_WAIST}"
+        if (self.category in (CATEGORY_WEAPON, CATEGORY_ACCESSORY)
+                and self.detail_type):
+            return f"风物志·{self.detail_type}"
         return self.subcategory or self.equip_type or self.category
 
     def models_for(self, gender: str) -> list[str]:
@@ -555,7 +557,7 @@ class ArtItem:
         """是否有任一性别 / 部件的模型。
 
         只有图标、没有模型的条目仍可浏览，但不能参与换装；界面据此标注
-        “模型缺失”。不能用 ``model`` 判断：腰饰等 composite 入口在解析失败时
+        “模型缺失”。不能用 ``model`` 判断：饰品等 composite 入口在解析失败时
         也可能留下空串，统一看解析后的部件列表更可靠。
         """
         return bool(self.male_model or self.female_model
@@ -578,7 +580,7 @@ class Catalog:
                *, category: str | None = None,
                subcategory: str | None = None,
                identity_group: str | None = None,
-               weapon_type: str | None = None) -> list[ArtItem]:
+               detail_type: str | None = None) -> list[ArtItem]:
         text = text.strip().lower()
         sort_identity = bool(subcategory == SUB_IDENTITY or identity_group)
         out = []
@@ -589,7 +591,7 @@ class Catalog:
                 continue
             if identity_group and it.identity_group != identity_group:
                 continue
-            if weapon_type and it.weapon_type != weapon_type:
+            if detail_type and it.detail_type != detail_type:
                 continue
             # 性别只约束服装；武器、坐骑不区分性别，避免切性别后整列表消失。
             if gender and it.category == CATEGORY_CLOTHING and \
@@ -1119,15 +1121,15 @@ def _build_card_items(res_dir: Path, card: dict[str, dict[str, str]],
             label = _CARD_SUBTYPE_LABELS.get(subtype.strip(), "挂件")
         else:
             label = _CARD_TYPE_LABELS.get(main_type, "风物志")
-        category, subcategory, weapon_type = classify_card(
+        category, subcategory, detail_type = classify_card(
             main_type, values.get("ItemType", ""), subtype)
         if category == CATEGORY_WEAPON:
-            equip_type = (f"风物志·{weapon_type}" if weapon_type
+            equip_type = (f"风物志·{detail_type}" if detail_type
                           else "风物志·武器")
         elif category == CATEGORY_MOUNT:
             equip_type = SUB_MOUNT
-        elif category == CATEGORY_WAIST:
-            equip_type = f"风物志·{CATEGORY_WAIST}"
+        elif category == CATEGORY_ACCESSORY:
+            equip_type = f"风物志·{detail_type or '饰品'}"
         elif label == "风物志":
             equip_type = "风物志"
         else:
@@ -1181,12 +1183,12 @@ def _build_card_items(res_dir: Path, card: dict[str, dict[str, str]],
         # 风物志卡牌图标统一在 gui\special\card\<段号>.png；实测 MainType 1/2/3
         # 全部命中。不能用 itemartstatic 的段号兜底：card.ini 的段号会和武器
         # 美术 ID 撞车，导致衣服/坐骑显示成武器图标。
-        # 极少数旧腰饰只在 gui_language.package 里保留同名卡图（如 1552），
+        # 极少数旧饰品只在 gui_language.package 里保留同名卡图（如 1552），
         # 主路径缺失时再查一次本地化目录；其它类型仍只认主路径。
         card_icon = ""
         if section.isdigit():
             icon_paths = [rf"gui\special\card\{section}.png"]
-            if category == CATEGORY_WAIST:
+            if category == CATEGORY_ACCESSORY:
                 icon_paths.append(
                     rf"gui\language\chineses\card\{section}.png")
             for icon_rel in icon_paths:
@@ -1228,7 +1230,7 @@ def _build_card_items(res_dir: Path, card: dict[str, dict[str, str]],
             extra=values, male_model=male_model, female_model=female_model,
             male_icon=male_icon, female_icon=female_icon, parts=parts,
             category=category, subcategory=subcategory,
-            weapon_type=weapon_type,
+            detail_type=detail_type,
             model_effect=model_effect,
             action_effects=list(action_effects.get(section, [])),
             missing_models=missing_models,

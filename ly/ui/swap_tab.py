@@ -16,13 +16,14 @@ from tkinter import filedialog, messagebox, ttk
 from ..core import backup as backup_util
 from ..core import backupmeta, gameproc, recover, swapper
 from ..core.catalog import (
+    ACCESSORY_PARTS,
+    CATEGORY_ACCESSORY,
     CATEGORY_CLOTHING,
     CATEGORY_MOUNT,
-    CATEGORY_WAIST,
     CATEGORY_WEAPON,
     IDENTITY_GROUPS,
+    SUB_CARD_ACCESSORY,
     SUB_CARD_CLOTHING,
-    SUB_CARD_WAIST,
     SUB_IDENTITY,
     WEAPON_TYPES,
 )
@@ -61,6 +62,15 @@ _PART_LABELS = {
 
 def _part_label(kind: str) -> str:
     return _PART_LABELS.get((kind or "").lower(), kind or "部件")
+
+
+# 特效移植方式：显示文案与 core 常量分开，配置里只存稳定值。
+_EFFECT_MODE_LABELS = {
+    swapper.EFFECT_MODE_CARD: "跟随卡牌动作",
+    swapper.EFFECT_MODE_PERSISTENT: "常驻饰品",
+}
+_EFFECT_MODE_VALUES = tuple(_EFFECT_MODE_LABELS.values())
+_EFFECT_MODE_BY_LABEL = {label: mode for mode, label in _EFFECT_MODE_LABELS.items()}
 
 
 # 抽屉遮罩：Toplevel + -alpha，只在 Windows 上启用；不要时直接改 False。
@@ -147,24 +157,24 @@ class EquipPicker(tk.Frame):
 
         self.detail = {}
         self._detail_full: dict[str, str] = {}
-        for label in ("名称", "图标", "模型", "贴图", "特效", "类型", "状态"):
+        for label in ("名称", "图标", "模型", "美术编号", "特效", "类型", "状态"):
             row = tk.Frame(right, bg=theme.colors["surface"])
             row.pack(fill="x", pady=px(1))
-            tk.Label(row, text=label, width=4, anchor="e", bg=theme.colors["surface"],
+            tk.Label(row, text=label, width=5, anchor="e", bg=theme.colors["surface"],
                      fg=theme.colors["muted"], font=theme.font_small).pack(side="left")
             val = tk.Label(row, text="-", anchor="w", bg=theme.colors["surface"],
                            fg=theme.colors["ink_soft"], font=theme.font_small)
             val.pack(side="left", fill="x", expand=True, padx=(px(6), 0))
             self.detail[label] = val
-            ToolTip(val, lambda l=label: self._detail_full.get(l, ""))
+            ToolTip(val, lambda l=label: self._detail_tooltip(l))
 
     # ------------------------------------------------------------- 数据
     def set_filter(self, category: str | None = None,
                    subcategory: str | None = None,
                    identity_group: str | None = None,
-                   weapon_type: str | None = None) -> None:
+                   detail_type: str | None = None) -> None:
         """更新类型筛选（不改变搜索词与性别）。"""
-        state = (category, subcategory, identity_group, weapon_type)
+        state = (category, subcategory, identity_group, detail_type)
         if state == self.filter_state:
             return
         self.filter_state = state
@@ -173,7 +183,7 @@ class EquipPicker(tk.Frame):
             self.current = None
             self.thumb.delete("all")
             self._photo = None
-            for key in ("名称", "图标", "模型", "贴图", "特效", "类型", "状态"):
+            for key in ("名称", "图标", "模型", "美术编号", "特效", "类型", "状态"):
                 self._set_detail_value(key, "-")
 
     def set_gender(self, gender: str | None) -> None:
@@ -193,7 +203,7 @@ class EquipPicker(tk.Frame):
         self._thumb_key = None
         self._refresh_list()
         self._detail_full.clear()
-        for key in ("名称", "图标", "模型", "贴图", "特效", "类型", "状态"):
+        for key in ("名称", "图标", "模型", "美术编号", "特效", "类型", "状态"):
             self._detail_full[key] = "-"
             self.detail[key].configure(text="-")
         self.thumb.delete("all")
@@ -220,13 +230,13 @@ class EquipPicker(tk.Frame):
             return
         labels: list[str] = []
         replaced_rows: list[int] = []
-        category, subcategory, identity_group, weapon_type = self.filter_state
+        category, subcategory, identity_group, detail_type = self.filter_state
         for it in self.catalog.filter(self.search_var.get(), limit=PICKER_LIMIT,
                                       gender=self.gender,
                                       category=category,
                                       subcategory=subcategory,
                                       identity_group=identity_group,
-                                      weapon_type=weapon_type):
+                                      detail_type=detail_type):
             self.items.append(it)
             # 身份装按门派/势力分组后，在行首显示二级分组，长名称也一眼能看出
             # 属于哪个门派；行尾只保留一级分类，避免重复。
@@ -256,6 +266,14 @@ class EquipPicker(tk.Frame):
         self._detail_full[key] = full
         self.detail[key].configure(text=_short(full, limit))
 
+    def _detail_tooltip(self, key: str) -> str:
+        """详情行的悬浮说明；“美术编号”要解释清楚它不是贴图路径。"""
+        if key == "美术编号":
+            return ("装备 / 卡牌的美术编号（ArtPack / ConfigID），不是 .dds 贴图路径。\n"
+                    "坐骑和风物志服装的模型字段直接指向目录，贴图在模型目录内按 "
+                    "_d / _n / _s 角色匹配，因此这里可能为空。")
+        return self._detail_full.get(key, "")
+
     def _set_detail(self, it: ArtItem) -> None:
         self.current = it
         self._set_detail_value("名称", it.label)
@@ -266,7 +284,7 @@ class EquipPicker(tk.Frame):
             # 客户端资源缺失，而不是工具没有识别到条目。
             model_text = "缺失：" + "、".join(dict.fromkeys(it.missing_models))
         self._set_detail_value("模型", model_text)
-        self._set_detail_value("贴图", it.art_pack)
+        self._set_detail_value("美术编号", it.art_pack)
         self._set_detail_value("特效", it.effect_label)
         self._set_detail_value("类型", it.type_label)
         record = self.badges.get(it.key)
@@ -435,6 +453,10 @@ class SwapTab(tk.Frame):
         self.class_var = tk.StringVar(value="全部")
         self.sub_var = tk.StringVar(value="全部")
         self.part_var = tk.StringVar(value="整套")
+        effect_mode = config.get("swap_effect_mode", swapper.EFFECT_MODE_CARD)
+        self.effect_var = tk.StringVar(
+            value=_EFFECT_MODE_LABELS.get(effect_mode,
+                                          _EFFECT_MODE_LABELS[swapper.EFFECT_MODE_CARD]))
         self.pending: list[tuple[ArtItem, ArtItem]] = []
         self._pending_expanded = False
         self._history_expanded = False
@@ -470,8 +492,8 @@ class SwapTab(tk.Frame):
             classes = ("风物志武器",)
         elif type_ == CATEGORY_MOUNT:
             classes = ("战马",)
-        elif type_ == CATEGORY_WAIST:
-            classes = (SUB_CARD_WAIST,)
+        elif type_ == CATEGORY_ACCESSORY:
+            classes = (SUB_CARD_ACCESSORY,)
         else:
             classes = ("全部",)
         self.class_box.configure(values=classes)
@@ -483,6 +505,8 @@ class SwapTab(tk.Frame):
             subs = ("全部",) + IDENTITY_GROUPS
         elif type_ == CATEGORY_WEAPON:
             subs = ("全部",) + WEAPON_TYPES
+        elif type_ == CATEGORY_ACCESSORY:
+            subs = ("全部",) + ACCESSORY_PARTS
         else:
             subs = ("全部",)
         self.sub_box.configure(values=subs)
@@ -516,6 +540,21 @@ class SwapTab(tk.Frame):
             return "body"
         return "all"
 
+    def _effect_mode(self) -> str:
+        return _EFFECT_MODE_BY_LABEL.get(
+            self.effect_var.get(), swapper.EFFECT_MODE_CARD)
+
+    def _on_effect_mode_change(self, _event=None) -> None:
+        """切换特效移植方式；只影响后续应用，不重写已经写入的记录。"""
+        mode = self._effect_mode()
+        self.config.set("swap_effect_mode", mode)
+        if mode == swapper.EFFECT_MODE_PERSISTENT:
+            self.action_info.configure(
+                text="特效模式：常驻饰品（不依赖武技书，仅本机可见）")
+        else:
+            self.action_info.configure(
+                text="特效模式：跟随卡牌动作（需游戏内启用外观武技）")
+
     def _update_gender_visibility(self) -> None:
         """性别是服装专属条件：其他类型直接隐藏，避免误以为武器/坐骑也分性别。"""
         if self.type_var.get() == CATEGORY_CLOTHING:
@@ -545,7 +584,7 @@ class SwapTab(tk.Frame):
         type_ = self.type_var.get()
         cls = self.class_var.get()
         sub = self.sub_var.get()
-        category = subcategory = identity_group = weapon_type = None
+        category = subcategory = identity_group = detail_type = None
         if type_ == CATEGORY_CLOTHING:
             category = CATEGORY_CLOTHING
             if cls == SUB_IDENTITY:
@@ -557,13 +596,15 @@ class SwapTab(tk.Frame):
         elif type_ == CATEGORY_WEAPON:
             category = CATEGORY_WEAPON
             if sub != "全部":
-                weapon_type = sub
+                detail_type = sub
         elif type_ == CATEGORY_MOUNT:
             category = CATEGORY_MOUNT
-        elif type_ == CATEGORY_WAIST:
-            category = CATEGORY_WAIST
-            subcategory = SUB_CARD_WAIST
-        return category, subcategory, identity_group, weapon_type
+        elif type_ == CATEGORY_ACCESSORY:
+            category = CATEGORY_ACCESSORY
+            subcategory = SUB_CARD_ACCESSORY
+            if sub != "全部":
+                detail_type = sub
+        return category, subcategory, identity_group, detail_type
 
     def _apply_filters(self) -> None:
         # 性别只在对“服装”筛选时生效；切到武器/坐骑时显式解除，
@@ -584,8 +625,8 @@ class SwapTab(tk.Frame):
                 return CATEGORY_WEAPON
             if item.category == CATEGORY_MOUNT:
                 return CATEGORY_MOUNT
-            if item.category == CATEGORY_WAIST:
-                return CATEGORY_WAIST
+            if item.category == CATEGORY_ACCESSORY:
+                return CATEGORY_ACCESSORY
         return CATEGORY_CLOTHING
 
     def _reset_filters(self, item: ArtItem | None = None) -> None:
@@ -641,12 +682,12 @@ class SwapTab(tk.Frame):
         self.type_box = ttk.Combobox(
             filters, textvariable=self.type_var,
             values=(CATEGORY_CLOTHING, CATEGORY_WEAPON, CATEGORY_MOUNT,
-                    CATEGORY_WAIST),
+                    CATEGORY_ACCESSORY),
             width=6, state="readonly", font=self.theme.font_small)
         self.type_box.pack(side="left", padx=(0, px(12)))
         self.type_box.bind("<<ComboboxSelected>>", self._on_type_change)
         ToolTip(self.type_box,
-                "只替换同一类型：服装→服装、武器→武器、坐骑→坐骑、腰饰→腰饰。\n"
+                "只替换同一类型：服装→服装、武器→武器、坐骑→坐骑、饰品→饰品。\n"
                 "“全部”选项会在后续“自由搭配”模式开放。")
 
         self.class_label = tk.Label(
@@ -679,7 +720,7 @@ class SwapTab(tk.Frame):
                 "身份装列表按门派/势力/世家分组排序；星垂城校服在所属门派下按低/中/高排列。\n"
                 "风物志服装缺少头部时，只替换它实际拥有的部件，头部保持原样。\n"
                 "武器只允许同类型替换（单剑不能换成双剑）；服装必须支持当前性别。\n"
-                "腰饰只允许风物志腰饰之间互换，不会与服装或其它挂件混排。")
+                "饰品只允许同部位替换（手部不能换成腰部），不会与服装或其它挂件混排。")
 
         # 部件选择只对“风物志服装”生效：衣服与头部可以分开替换。
         self.part_frame = tk.Frame(filters, bg=c["surface"])
@@ -732,6 +773,25 @@ class SwapTab(tk.Frame):
                     command=self.restore).pack(side="left")
         RoundButton(self.actions, self.theme, "＋ 加入待修改", variant="soft",
                     command=self.add_pending).pack(side="left", padx=(px(8), 0))
+
+        self.effect_frame = tk.Frame(self.actions, bg=c["bg"])
+        self.effect_frame.pack(side="left", padx=(px(8), 0))
+        tk.Label(self.effect_frame, text="特效", bg=c["bg"], fg=c["muted"],
+                 font=self.theme.font_small).pack(side="left", padx=(0, px(4)))
+        self.effect_box = ttk.Combobox(
+            self.effect_frame, textvariable=self.effect_var,
+            values=_EFFECT_MODE_VALUES, width=16, state="readonly",
+            font=self.theme.font_small)
+        self.effect_box.pack(side="left")
+        self.effect_box.bind("<<ComboboxSelected>>", self._on_effect_mode_change)
+        ToolTip(self.effect_box,
+                "跟随卡牌动作：把 card<ID> 动作特效一起写进 actioneffect.xml；\n"
+                "需要游戏内启用对应“外观武技书”才会播放。\n\n"
+                "常驻饰品：只写模型自带的 EffectModel（effectmodel.ini），\n"
+                "不依赖武技书，穿上饰品就会显示；但特效常驻在骨骼上，\n"
+                "不跟战斗动作走，且只有本机客户端可见。\n\n"
+                "目标饰品不是 composite 结构时，常驻模式只能换外观、无法附加特效。")
+
         self.apply_button = RoundButton(self.actions, self.theme, "确认修改",
                                         variant="primary", command=self.apply)
         self.apply_button.pack(side="left", padx=px(8))
@@ -1551,7 +1611,7 @@ class SwapTab(tk.Frame):
 
         batch = swapper.plan_batch(
             self.catalog, pairs, gender=self._gender_key(),
-            part_scope=self._part_scope())
+            part_scope=self._part_scope(), effect_mode=self._effect_mode())
         if batch.conflicts:
             messagebox.showerror(
                 "无法重新应用", "\n\n".join(batch.conflicts[:6]), parent=self)
@@ -1782,8 +1842,10 @@ class SwapTab(tk.Frame):
 
         catalog = self.catalog
         part_scope = self._part_scope()
+        effect_mode = self._effect_mode()
         batch = swapper.plan_batch(catalog, pairs, gender=self._gender_key(),
-                                   part_scope=part_scope)
+                                   part_scope=part_scope,
+                                   effect_mode=effect_mode)
         if batch.conflicts:
             messagebox.showerror("无法同时修改", "\n\n".join(batch.conflicts),
                                  parent=self)
@@ -1815,11 +1877,50 @@ class SwapTab(tk.Frame):
         elif has_card_cloth and part_scope == "body":
             detail += "\n本次只替换风物志衣服（衣/裤/鞋），头部保持当前外观。"
         if any(src.effect_label or dst.effect_label for src, dst in pairs):
-            detail += ("\n本次会同步处理卡牌动作特效"
-                       "（如冰晶莲华的 card649 莲花特效）。\n"
-                       "若该特效还依赖游戏内的“外观武技书”"
-                       "（例如金顶绵掌莲华武技），请先在游戏内启用武技；"
-                       "本工具只改客户端资源，不能代替角色技能激活。")
+            if effect_mode == swapper.EFFECT_MODE_PERSISTENT:
+                detail += ("\n本次使用“常驻饰品”特效模式：只写模型自带的 "
+                           "EffectModel（effectmodel.ini），不改 actioneffect.xml，"
+                           "因此不依赖外观武技书。\n"
+                           "特效会常驻挂在饰品骨骼上，不跟战斗动作走，且仅本机可见。")
+                no_model_effect = [
+                    dst.label for _src, dst in pairs
+                    if dst.action_effects and not dst.model_effect]
+                if no_model_effect:
+                    detail += ("\n以下目标只有卡牌动作特效、没有模型自带特效，"
+                               "常驻模式无法移植："
+                               + "、".join(no_model_effect[:4]))
+                    if len(no_model_effect) > 4:
+                        detail += " 等"
+                # 常驻模式刻意不碰 actioneffect.xml；当前物品已有的 card<ID>
+                # 动作特效不会被删除，需要提醒用户先清理，避免旧特效继续播放。
+                stale_effects = [src.label for src, _dst in pairs
+                                 if src.action_effects]
+                if stale_effects:
+                    detail += ("\n注意：以下当前物品在 actioneffect.xml 里已有 "
+                               "card<ID> 动作特效；常驻模式不会删除它。"
+                               "若之前用“跟随卡牌动作”应用过，请先“恢复这一项”"
+                               "或改用“跟随卡牌动作”清理：\n  · "
+                               + "\n  · ".join(stale_effects[:4]))
+                    if len(stale_effects) > 4:
+                        detail += "\n  · …"
+                # 部分老饰品直接指向 .xmod，没有 composite.ini；模型可以换，
+                # 但 EffectModel 没有挂载入口，只能提示用户“特效不会生效”。
+                effect_unresolved = list(dict.fromkeys(
+                    msg for plan in batch.plans for msg in plan.unresolved
+                    if "无法附加特效" in msg))
+                if effect_unresolved:
+                    shown = effect_unresolved[:4]
+                    detail += ("\n以下目标模型不是 composite 结构，"
+                               "常驻特效无法附加（外观仍会替换）：\n  · "
+                               + "\n  · ".join(shown))
+                    if len(effect_unresolved) > 4:
+                        detail += "\n  · …"
+            else:
+                detail += ("\n本次会同步处理卡牌动作特效"
+                           "（如冰晶莲华的 card649 莲花特效）。\n"
+                           "若该特效还依赖游戏内的“外观武技书”"
+                           "（例如金顶绵掌莲华武技），请先在游戏内启用武技；"
+                           "本工具只改客户端资源，不能代替角色技能激活。")
         notes = self._part_notes(pairs, self._gender_key(), part_scope)
         if notes:
             detail += "\n\n部件差异：\n" + "\n".join(f"  · {n}" for n in notes[:4])

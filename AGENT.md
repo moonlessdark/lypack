@@ -131,10 +131,11 @@ python -m PyInstaller --noconfirm --clean LYPackTool.spec
 
 - [x] PCK0 解包 / 打包 / 编辑 / 预览；`.BAK` / `配置.LYS` 工作流。
 - [x] 一键换装：读取 ini 数据、单件/批量替换、备份、还原、替换记录。
-- [x] 换装类型筛选（2026-12-01）：服装 / 武器 / 坐骑；服装再分身份装
+- [x] 换装类型筛选（2026-12-01）：服装 / 武器 / 坐骑 / 饰品；服装再分身份装
       （宗派、势力、隐世、世家、帮会、生活、玩法）与风物志服装；
-      武器按风物志 11 类细分；坐骑只开放战马。界面与 `swapper.plan_batch()`
-      双层校验：性别必须一致、武器类型必须一致、身份装与风物志服装禁止互转。
+      武器按风物志 11 类细分；饰品按手部/腰部/背部/披风/面具细分；
+      坐骑只开放战马。界面与 `swapper.plan_batch()` 双层校验：
+      性别必须一致、细分必须一致、身份装与风物志服装禁止互转。
 - [x] 筛选栏顺序（2026-12-02）：类型下拉移除“全部”，默认“服装”；性别紧跟
       类型，之后才是分类、细分。定位记录/清单项时会按目标类型自动切换
       服装/武器/坐骑。“全部”留待后续“自由搭配”模式开放。
@@ -175,13 +176,12 @@ python -m PyInstaller --noconfirm --clean LYPackTool.spec
 - [x] 模型缺失条目提示（2026-12-02）：映射后仍然找不到模型的旧条目，
       保留浏览但列表与详情标注“模型缺失”；加入待修改或应用时直接说明
       缺失的模型名并拒绝替换，不再只提示“没有可替换的资源”。
-- [x] 风物志腰饰（2026-12-02）：`card.ini` 的 `MainType=5 / SubType=2` 单独归入
-      类型“腰饰”，分类“风物志”，真实客户端共 103 条；模型是
-      `obj\part\part_waist_*`（主要在 `obj_other.package`），入口写成
+- [x] 风物志饰品（2026-12-02）：`card.ini` 的 `MainType=5` 统一归入
+      类型“饰品”、分类“风物志”，细分手部/腰部/背部/披风/面具（`SubType=1..5`）。
+      模型是 `obj\part\part_waist_*`（主要在 `obj_other.package`），入口写成
       `...\composite` 时按同目录 `composite.ini` 的 `Model=` 解析。
-      其它 `MainType=5` 部位（手饰/背饰/披风/面具）暂不开放。
-      腰饰卡图缺失时回退 `gui\language\chineses\card\<段号>.png`。
-- [x] 腰饰额外战斗特效（2026-12-02）：冰晶莲华（card 649）除模型自带
+      饰品卡图缺失时回退 `gui\language\chineses\card\<段号>.png`。
+- [x] 饰品额外战斗特效（2026-12-02）：冰晶莲华（card 649）除模型自带
       `EffectModel=light_move_1395` 外，`actioneffect.xml` 还有
       `<EffectItem Name="card649">`（`lianhua_ys01.dds` 莲花粒子）。
       换装时同步改写目标 `composite.ini` / `effectmodel.ini`，并把来源的
@@ -190,6 +190,14 @@ python -m PyInstaller --noconfirm --clean LYPackTool.spec
       注意：冰晶莲华对应的“金顶绵掌”莲华风格还依赖游戏内“外观武技书”
       `book_fwz_CS_em_jdmz01`（`WuJiIndex=2005` → `fwz_CS_em_jdmz2005`）；
       武技学习/启用是角色服务器状态，客户端资源工具无法代替，只能在界面提示用户。
+- [x] 特效移植方式（2026-12-02）：换装页“特效”下拉提供
+      `跟随卡牌动作` / `常驻饰品`。前者保持旧行为并修改 `actioneffect.xml`；
+      后者只写模型自带 `EffectModel`，跳过 `card<ID>` 动作特效，
+      因此不依赖外观武技书，但特效常驻、不跟战斗动作走，且仅本机可见。
+      配置项为 `swap_effect_mode`（`card` / `persistent`）。
+- [x] 详情“美术编号”（2026-12-02）：原“贴图”一栏实际显示
+      `ArtPack / ConfigID`，不是 `.dds` 路径；坐骑和风物志服装没有该字段，
+      显示为空是正常现象。界面已改名并补充悬浮说明。
 - [x] 性别筛选移入换装筛选栏，仅类型=服装时渲染并参与过滤。
 - [x] 预览图自适应缩放：`fit_photo()` 优先用 Pillow 做等比放大/缩小，
       未安装 Pillow 时回退 Tk 的 `zoom` / `subsample`；换装页与资源包预览共用。
@@ -276,10 +284,10 @@ python -m PyInstaller --noconfirm --clean LYPackTool.spec
       `EquipType=Suit/NewSuit`，再按 `attire_origin.ini` 白名单归入
       宗派 / 势力 / 隐世 / 世家 / 帮会 / 生活，`fashion_suit.ini[activity]`
       归入“玩法”；白名单缺失时才退回 QName 前缀推断。
-- [x] 风物志腰饰（2026-12-02）：`MainType=5` 是“挂件”，`SubType` 区分部位
-      （1 手饰、2 腰饰、3 背饰、4 披风、5 面具）。当前只把 `SubType=2`
-      开放为类型“腰饰”，分类“风物志”，共 103 条；腰饰模型都在
-      `obj_other.package` 的 `obj\part\part_waist_*` 目录。
+- [x] 风物志饰品（2026-12-02）：`MainType=5` 是“挂件”，`SubType` 区分部位
+      （1 手部、2 腰部、3 背部、4 披风、5 面具），统一开放为类型“饰品”、
+      分类“风物志”；模型都在 `obj_other.package` 的
+      `obj\part\part_waist_*` 目录。
 - [x] 风物志图标（2026-12-02）：`gui\special\card\<段号>.png` 是卡牌实际图标，
       服装/武器/坐骑分别 409/352/31 条全部命中；`itemartstatic` 的段号会与
       武器美术 ID 撞号，**不能**作为卡牌图标的兜底。
@@ -408,6 +416,10 @@ for pkg_path in sorted(res.glob("*.package")):
   其它命名或增加第 4 档，需要同步调整 `STAR_CITY_RE` / `STAR_CITY_TIERS`。
 - 坐骑目前只收录 `card.ini` 的 `MainType=3`（战马）；`new_ride.ini` 里的普通坐骑
   没有可用的模型路径映射，暂未纳入“普通战马 ↔ 风物志战马”替换。
+- “常驻饰品”特效模式只是把来源 `effectmodel.ini` 复制到目标目录，
+  依赖目标模型存在相同骨骼（如 `Model::ZZZ01`）；骨骼不一致时可能不显示或位置偏移。
+  该模式不修改 `actioneffect.xml`，因此不会让服务器未启用的外观武技变成可用；
+  特效只在安装了同一份修改的客户端上可见。
 - 身份装是一整身 `Suit` 模型，风物志服装是衣/帽/裤/鞋分部件；两者结构不同，
   已禁止互转。风物志目标缺少头部时，只替换存在的部件，缺失部件保持原样。
 - 备份是完整文件副本，`obj_char_b/g` 单个包约 3.2GB；新策略最多保留

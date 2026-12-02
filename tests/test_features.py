@@ -801,11 +801,11 @@ def test_swap_filters() -> None:
 
     sword = swapper.ArtItem(
         key="w1", name="单剑", category="武器",
-        subcategory="风物志·武器", weapon_type="单剑",
+        subcategory="风物志·武器", detail_type="单剑",
         male_model="sword_w1", female_model="sword_w1")
     dual = swapper.ArtItem(
         key="w2", name="双剑", category="武器",
-        subcategory="风物志·武器", weapon_type="双剑",
+        subcategory="风物志·武器", detail_type="双剑",
         male_model="sword_w2", female_model="sword_w2")
     assert swapper.validate_pair(sword, sword) == ""
     assert "武器类型" in swapper.validate_pair(sword, dual)
@@ -845,7 +845,7 @@ def test_swap_filters() -> None:
         items=[male_id, female_id, card_male, sword, dual, mount])
     got = cat.filter("", category="服装", subcategory="身份装", gender="male")
     assert [it.key for it in got] == ["m1"]
-    got = cat.filter("", category="武器", weapon_type="单剑")
+    got = cat.filter("", category="武器", detail_type="单剑")
     assert [it.key for it in got] == ["w1"]
     got = cat.filter("", category="坐骑")
     assert [it.key for it in got] == ["h1"]
@@ -1042,12 +1042,20 @@ def test_weapon_effect_alias() -> None:
         print("weapon effect alias OK")
 
 
-def test_waist_ornaments() -> None:
-    """风物志腰饰：MainType=5/SubType=2 单独归类，composite 入口可解析。"""
+def test_accessories() -> None:
+    """风物志饰品：MainType=5 的五个部位统一归类，composite 入口可解析。"""
     assert catalog_mod.classify_card("5", "", "2") == (
-        "腰饰", "风物志", "")
-    # MainType=5 的其它部位仍归“其他”，不会混进腰饰列表。
-    assert catalog_mod.classify_card("5", "", "1") == ("其他", "", "")
+        "饰品", "风物志", "腰部")
+    assert catalog_mod.classify_card("5", "", "1") == (
+        "饰品", "风物志", "手部")
+    assert catalog_mod.classify_card("5", "", "3") == (
+        "饰品", "风物志", "背部")
+    assert catalog_mod.classify_card("5", "", "4") == (
+        "饰品", "风物志", "披风")
+    assert catalog_mod.classify_card("5", "", "5") == (
+        "饰品", "风物志", "面具")
+    # 未知部位仍归“其他”，不会混进饰品列表。
+    assert catalog_mod.classify_card("5", "", "9") == ("其他", "", "")
 
     with tempfile.TemporaryDirectory() as td:
         res = Path(td) / "res"
@@ -1087,25 +1095,30 @@ def test_waist_ornaments() -> None:
         items, _unresolved = catalog_mod._build_card_items(res, card, {}, {})
         waist = next(item for item in items if item.key == "card:900")
         hand = next(item for item in items if item.key == "card:901")
-        assert waist.category == "腰饰"
+        assert waist.category == "饰品"
         assert waist.subcategory == "风物志"
-        assert waist.equip_type == "风物志·腰饰"
-        assert waist.type_label == "风物志·腰饰"
+        assert waist.detail_type == "腰部"
+        assert waist.equip_type == "风物志·腰部"
+        assert waist.type_label == "风物志·腰部"
         assert waist.icon == r"res\gui\special\card\900.png"
         assert waist.model == waist_model
-        assert hand.category == "其他"
+        assert hand.category == "饰品"
+        assert hand.detail_type == "手部"
 
         cat = swapper.Catalog(res_dir=res, items=items, data_dir=res)
-        got = cat.filter("", category="腰饰", subcategory="风物志")
+        got = cat.filter("", category="饰品", subcategory="风物志")
+        assert sorted(item.key for item in got) == ["card:900", "card:901"]
+        got = cat.filter("", category="饰品", detail_type="腰部")
         assert [item.key for item in got] == ["card:900"]
         assert swapper.validate_pair(waist, waist) == ""
-        assert "同一类型" in swapper.validate_pair(waist, hand)
+        assert "细分" in swapper.validate_pair(waist, hand) or \
+            "部位" in swapper.validate_pair(waist, hand)
 
         rec = SwapRecord(source_key=waist.key, source_label=waist.label,
                          source_type=waist.equip_type)
-        assert rec.category == "腰饰"
+        assert rec.category == "饰品"
         clear_asset_index(res)
-        print("waist ornaments OK")
+        print("accessories OK")
 
 
 def test_card_effect_xml() -> None:
@@ -1190,6 +1203,10 @@ def test_waist_effect_swap() -> None:
             WriteEntry(
                 r"res\obj\part\part_waist_2_64\part_waist_1_64.xmod",
                 b"XVAM-SOURCE"),
+            # 老腰饰直接指向 .xmod，没有 composite.ini；常驻特效没有挂载入口。
+            WriteEntry(
+                r"res\obj\part\part_waist_3_00\part_waist_3_00.xmod",
+                b"XVAM-PLAIN"),
         ])
         write_package(res / "ini.package", [
             WriteEntry(effectplan.ACTION_EFFECT_PATH, xml.encode("utf-8")),
@@ -1237,7 +1254,7 @@ def test_waist_effect_swap() -> None:
         # 同一批不能有多个目标同时改写 actioneffect.xml，否则后一份会覆盖前一份。
         second = swapper.ArtItem(
             key="card:601", name="第二个腰饰", qname="601",
-            category="腰饰", subcategory="风物志",
+            category="饰品", subcategory="风物志", detail_type="腰部",
             parts=[swapper.ModelPart("Waist", target.male_model,
                                      target.female_model)])
         conflict = swapper.plan_batch(cat, [(target, source), (second, source)])
@@ -1252,6 +1269,33 @@ def test_waist_effect_swap() -> None:
         reverse_effect = reverse.payloads[effect_key].decode("utf-8")
         assert 'Name="card649"' not in reverse_effect
         assert 'Name="card600"' not in reverse_effect
+
+        # 常驻模式：只写模型自带 EffectModel，不改 actioneffect.xml，
+        # 因此不需要外观武技书，也不会再产生“同批多项改动作特效”的冲突。
+        persistent = swapper.plan_swap(
+            cat, target, source, effect_mode=swapper.EFFECT_MODE_PERSISTENT)
+        assert target_composite_key in persistent.payloads
+        assert ("EffectModel=obj\\part\\part_waist_1_60\\effectmodel.ini"
+                in persistent.payloads[target_composite_key].decode("latin-1"))
+        assert effect_key not in persistent.payloads
+        assert all(pkg.name != "ini.package" for pkg in persistent.packages)
+        persistent_batch = swapper.plan_batch(
+            cat, [(target, source), (second, source)],
+            effect_mode=swapper.EFFECT_MODE_PERSISTENT)
+        assert not persistent_batch.conflicts
+
+        # 目标目录没有 composite.ini 时，外观仍可替换，但常驻特效无法附加；
+        # 计划里要留下明确原因，界面据此提示用户。
+        plain = swapper.ArtItem(
+            key="card:602", name="无 composite 腰饰", qname="602",
+            category="饰品", subcategory="风物志", detail_type="腰部",
+            parts=[swapper.ModelPart(
+                "Waist",
+                r"res\obj\part\part_waist_3_00\part_waist_3_00.xmod",
+                r"res\obj\part\part_waist_3_00\part_waist_3_00.xmod")])
+        plain_plan = swapper.plan_swap(
+            cat, plain, source, effect_mode=swapper.EFFECT_MODE_PERSISTENT)
+        assert any("无法附加特效" in msg for msg in plain_plan.unresolved)
         clear_asset_index(res)
         print("waist effect swap OK")
 
@@ -1478,7 +1522,7 @@ def main() -> None:
     test_missing_model_items()
     test_day_limited_removed()
     test_weapon_effect_alias()
-    test_waist_ornaments()
+    test_accessories()
     test_card_effect_xml()
     test_waist_effect_swap()
     test_identity_whitelist()

@@ -45,8 +45,10 @@ def _category_of(equip_type: str) -> str:
         return "武器"
     if "坐骑" in text or "战马" in text or "mount" in text:
         return "坐骑"
-    if "腰饰" in text or "waist" in text:
-        return "腰饰"
+    if any(k in text for k in ("饰品", "腰饰", "手饰", "背饰",
+                               "手部", "腰部", "背部", "披风", "面具",
+                               "waist")):
+        return "饰品"
     if any(k in text for k in ("时装", "服饰", "衣服", "服装",
                                "cloth", "fashion", "dress", "身份装")):
         return "时装"

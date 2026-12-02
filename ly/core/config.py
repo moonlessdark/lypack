@@ -31,6 +31,7 @@ class Config:
         "safe_names": True,
         "keep_backup": True,
         "swap_backup_keep": 5,
+        "swap_effect_mode": "card",
         "swap_history": {},
     }
 

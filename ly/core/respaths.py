@@ -373,7 +373,7 @@ _COMPOSITE_MODEL_RE = re.compile(r"^\s*Model\s*=\s*(.+?)\s*$", re.I | re.M)
 
 def _resolve_composite_model(res_dir: Path, raw: str, kind: str,
                              depth: int) -> str:
-    """风物志腰饰等挂件使用 ``...\\composite`` 作为模型入口。
+    """风物志饰品等挂件使用 ``...\\composite`` 作为模型入口。
 
     真实客户端在模型目录里放一个 ``composite.ini``，真正加载的 ``.xmod``
     写在 ``[COMPOSITE] Model=``。这里读取该字段后再按普通模型路径解析。
