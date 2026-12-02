@@ -156,6 +156,31 @@ def _gender_label(gender: str | None) -> str:
     return "男" if gender == "male" else "女"
 
 
+def _missing_model_message(item: ArtItem, gender: str | None) -> str:
+    """条目没有可用模型时返回面向用户的说明，有模型时返回空串。
+
+    真实客户端里存在只保留卡图、模型字段指向已删除资源的旧条目
+    （例如 card.ini 的 墨子剑鞘 -> sword_card_039，资源包里没有该文件）。
+    这类条目仍可浏览，但换装规划会得到空计划，界面最终只显示
+    “没有可替换的资源”，用户无法判断是工具问题还是资源缺失。
+    """
+    if item.category == CATEGORY_CLOTHING and gender:
+        available = bool(item.models_for(gender))
+    else:
+        available = item.has_model
+    if available:
+        return ""
+    refs = list(dict.fromkeys(ref for ref in item.missing_models if ref))
+    if refs:
+        shown = "、".join(refs[:3])
+        if len(refs) > 3:
+            shown += " 等"
+        return (f"「{item.label}」在当前客户端中找不到模型：{shown}。\n"
+                "该条目无法参与替换，请确认游戏资源是否完整。")
+    return (f"「{item.label}」在当前客户端中没有可用模型"
+            "（模型字段为空或无法解析），无法参与替换。")
+
+
 def validate_pair(original: ArtItem, target: ArtItem,
                   gender: str | None = None) -> str:
     """检查一组“当前物品 -> 目标外观”是否允许替换，返回空串表示通过。
@@ -191,6 +216,12 @@ def validate_pair(original: ArtItem, target: ArtItem,
             return "腰饰只支持风物志腰饰之间替换。"
     elif original.category != CATEGORY_OTHER:
         return "当前分类不支持换装。"
+    # 分类 / 性别 / 武器类型都通过后，再确认两边真的有可替换的模型。
+    # 旧条目可能只有卡图，模型指向已删除的资源（如 墨子剑鞘 -> sword_card_039）。
+    for item in (original, target):
+        message = _missing_model_message(item, gender)
+        if message:
+            return message
     return ""
 
 

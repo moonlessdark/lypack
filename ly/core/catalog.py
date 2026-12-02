@@ -39,6 +39,7 @@ from .respaths import (
     read_asset,
     resolve_asset_path,
     resolve_model_path,
+    resolve_weapon_sheaths,
     stem_of,
 )
 
@@ -464,6 +465,9 @@ class ArtItem:
     action_effects: list[str] = field(default_factory=list)
     # equipment.ini 的原始 [段名]；attire_origin.ini 白名单有时用段名而不是 QName。
     source_section: str = ""
+    # 数据里引用、但资源包中找不到的模型名。界面用它在列表和详情里标注
+    # “模型缺失”，避免用户选中后才得到一个笼统的“没有可替换的资源”。
+    missing_models: list[str] = field(default_factory=list)
     _search: str = field(default="", init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -547,6 +551,17 @@ class ArtItem:
         return bool(icon)
 
     @property
+    def has_model(self) -> bool:
+        """是否有任一性别 / 部件的模型。
+
+        只有图标、没有模型的条目仍可浏览，但不能参与换装；界面据此标注
+        “模型缺失”。不能用 ``model`` 判断：腰饰等 composite 入口在解析失败时
+        也可能留下空串，统一看解析后的部件列表更可靠。
+        """
+        return bool(self.male_model or self.female_model
+                    or any(p.male or p.female for p in self.parts))
+
+    @property
     def label(self) -> str:
         return self.name or self.qname or self.key
 
@@ -620,6 +635,15 @@ class Catalog:
 # --------------------------------------------------------------------------- #
 _SECTION_RE = re.compile(r"^\s*\[(.+?)\]\s*$")
 _CN_RE = re.compile(r"[\u4e00-\u9fff]")
+
+# 限时外观在客户端名称里带“（N天）”后缀（如“墨子剑鞘（1天）”）。
+# 这类资源到期后失效，换到角色上会在到期后变回默认外观，必须从目录移除。
+_DAY_LIMIT_RE = re.compile(r"[（(]\s*\d+\s*天\s*[）)]")
+
+
+def is_day_limited(name: str) -> bool:
+    """名称是否带天数限制；只认括号内的“数字 + 天”，避免误伤普通名称。"""
+    return bool(_DAY_LIMIT_RE.search(name or ""))
 
 
 def parse_ini(text: str) -> dict[str, dict[str, str]]:
@@ -1032,10 +1056,16 @@ def _build_equipment_items(res_dir: Path, equipment: dict[str, dict[str, str]],
             res_dir, _field(values, art_fields, ("Photo", "Icon", "ArtIcon", "Image")))
         female_icon = resolve_asset_path(
             res_dir, _field(values, art_fields, ("FemalePhoto",)))
-        if male_raw and not male_model:
+        missing_models: list[str] = []
+        if (male_raw and not male_model
+                and male_raw.strip().lower() not in ("none", "null", "0")):
             unresolved += 1
-        if female_raw and not female_model:
+            missing_models.append(male_raw)
+        if (female_raw and not female_model
+                and female_raw.strip().lower() not in ("none", "null", "0")):
             unresolved += 1
+            missing_models.append(female_raw)
+        missing_models = list(dict.fromkeys(missing_models))
         if not (male_model or female_model or male_icon or female_icon):
             continue
         name = _find_key(values, ("Name", "QName", "Text", "DisplayName"))
@@ -1066,7 +1096,7 @@ def _build_equipment_items(res_dir: Path, equipment: dict[str, dict[str, str]],
             male_icon=male_icon, female_icon=female_icon, parts=parts,
             category=category, subcategory=subcategory,
             identity_group=identity_group, identity_tier=star_tier,
-            source_section=section,
+            source_section=section, missing_models=missing_models,
         ))
     return items, unresolved
 
@@ -1116,15 +1146,38 @@ def _build_card_items(res_dir: Path, card: dict[str, dict[str, str]],
                 if model_effect:
                     break
         parts: list[ModelPart] = []
+        missing_models: list[str] = []
         for kind, male_path, female_path in _pair_card_parts(male_raw, female_raw):
             male_model = resolve_model_path(res_dir, male_path, kind) if male_path else ""
             female_model = resolve_model_path(res_dir, female_path, kind) if female_path else ""
             if male_path and not male_model:
                 unresolved += 1
+                missing_models.append(male_path)
             if female_path and not female_model:
                 unresolved += 1
+                missing_models.append(female_path)
             if male_model or female_model:
                 parts.append(ModelPart(kind, male_model, female_model))
+                if category == CATEGORY_WEAPON:
+                    # 武器鞘是独立模型：主模型换了、鞘不换会只换一半。
+                    # 按原始逻辑名查 playerweapon 映射，主/鞘各自配对。
+                    male_sheaths = resolve_weapon_sheaths(
+                        res_dir, male_path, kind)
+                    female_sheaths = resolve_weapon_sheaths(
+                        res_dir, female_path, kind)
+                    for idx in range(max(len(male_sheaths),
+                                         len(female_sheaths))):
+                        sheath_male = (male_sheaths[idx]
+                                       if idx < len(male_sheaths) else "")
+                        sheath_female = (female_sheaths[idx]
+                                         if idx < len(female_sheaths) else "")
+                        # 风物志武器男女共用外观；一侧缺失时用另一侧补齐，
+                        # 避免切到女性视图后鞘部件被过滤掉。
+                        sheath_male = sheath_male or sheath_female
+                        sheath_female = sheath_female or sheath_male
+                        parts.append(ModelPart(
+                            f"{kind}Sheath", sheath_male, sheath_female))
+        missing_models = list(dict.fromkeys(missing_models))
         # 风物志卡牌图标统一在 gui\special\card\<段号>.png；实测 MainType 1/2/3
         # 全部命中。不能用 itemartstatic 的段号兜底：card.ini 的段号会和武器
         # 美术 ID 撞车，导致衣服/坐骑显示成武器图标。
@@ -1178,11 +1231,26 @@ def _build_card_items(res_dir: Path, card: dict[str, dict[str, str]],
             weapon_type=weapon_type,
             model_effect=model_effect,
             action_effects=list(action_effects.get(section, [])),
+            missing_models=missing_models,
         ))
     return items, unresolved
 
 
 _CATALOG_FILES = tuple(sorted({Path(path).name for path in DATA_FILES.values()}))
+
+
+def _drop_day_limited(items: list[ArtItem]) -> tuple[list[ArtItem], int]:
+    """移除带天数限制的限时资源，返回 (保留条目, 移除数量)。
+
+    同时检查解析后的显示名、QName 和 ini 原始 Name：旧数据里 stringname
+    可能把显示名换成不带后缀的版本，但限时变体的原始 Name 仍带“（N天）”。
+    """
+    def limited(item: ArtItem) -> bool:
+        return any(is_day_limited(value) for value in (
+            item.name, item.qname, item.extra.get("Name", "")))
+
+    kept = [it for it in items if not limited(it)]
+    return kept, len(items) - len(kept)
 
 
 def _catalog_signature(data_dir: Path) -> tuple:
@@ -1327,10 +1395,16 @@ def load_catalog(
                  if (it.name.lower(), norm_rel(it.model)) not in existing)
     items.sort(key=lambda x: (x.name.lower(), x.key))
 
+    items, hidden_day_limited = _drop_day_limited(items)
+
     if hidden_identity:
         warnings.append(
             f"已按新版服装界面隐藏 {hidden_identity} 件不在当前白名单中的旧身份装"
             "（attire_origin.ini + fashion_suit.ini[activity]）。")
+    if hidden_day_limited:
+        warnings.append(
+            f"已移除 {hidden_day_limited} 件带天数限制的限时资源"
+            "（如“墨子剑鞘（1天）”）。")
     if unresolved_eq or unresolved_card:
         warnings.append(
             f"有 {unresolved_eq + unresolved_card} 个模型字段未能在资源包中定位，"

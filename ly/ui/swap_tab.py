@@ -236,6 +236,8 @@ class EquipPicker(tk.Frame):
                 prefix = f"{it.identity_subgroup} · "
                 type_label = f"身份装·{it.identity_group or '其他'}"
             tag = f"  [{type_label}]" if type_label else ""
+            if not it.has_model:
+                tag += "  [模型缺失]"
             replaced = self.badges.get(it.key)
             effect = "✦ " if it.effect_label else ""
             labels.append(
@@ -258,7 +260,12 @@ class EquipPicker(tk.Frame):
         self.current = it
         self._set_detail_value("名称", it.label)
         self._set_detail_value("图标", it.icon)
-        self._set_detail_value("模型", it.model)
+        model_text = it.model
+        if not model_text and it.missing_models:
+            # 直接显示数据里引用、但资源包中找不到的模型名，用户能判断是
+            # 客户端资源缺失，而不是工具没有识别到条目。
+            model_text = "缺失：" + "、".join(dict.fromkeys(it.missing_models))
+        self._set_detail_value("模型", model_text)
         self._set_detail_value("贴图", it.art_pack)
         self._set_detail_value("特效", it.effect_label)
         self._set_detail_value("类型", it.type_label)
@@ -266,6 +273,9 @@ class EquipPicker(tk.Frame):
         if record:
             self._set_detail_value("状态", f"已替换 → {record.target_label}", 26)
             self.detail["状态"].configure(fg=self.theme.colors["accent"])
+        elif not it.has_model:
+            self._set_detail_value("状态", "模型缺失（无法替换）", 26)
+            self.detail["状态"].configure(fg=self.theme.colors["danger"])
         else:
             self._set_detail_value("状态", "未替换（原始外观）", 26)
             self.detail["状态"].configure(fg=self.theme.colors["muted"])

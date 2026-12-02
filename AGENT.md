@@ -165,6 +165,16 @@ python -m PyInstaller --noconfirm --clean LYPackTool.spec
 - [x] 风物志图标校准（2026-12-02）：`card.ini` 条目的图标统一取
       `gui\special\card\<段号>.png`，服装/武器/坐骑实测 409/352/31 条全部命中；
       不再用 `itemartstatic` 的段号兜底，避免与武器美术 ID 撞号。
+- [x] 武器外观别名（2026-12-02）：`card.ini` 的 `MaleModelData` 只是逻辑名
+      （如墨子剑鞘 → `sword_card_039`），真实模型写在
+      `res\ini\effect\playerweapon\weapon_*.ini` 的 `[段名] Model=`。
+      `resolve_model_path()` 已按该映射解析，映射优先于同名 .xmod（修复
+      `sword_card_035` 这类同名遮蔽）；武器主模型与 `_sheath*` 独立鞘模型
+      一起拆成部件配对。当前客户端 61 条风物志武器的缺失模型全部解析，
+      不再出现“没有可替换的资源”。映射按包签名缓存，客户端更新后自动重建。
+- [x] 模型缺失条目提示（2026-12-02）：映射后仍然找不到模型的旧条目，
+      保留浏览但列表与详情标注“模型缺失”；加入待修改或应用时直接说明
+      缺失的模型名并拒绝替换，不再只提示“没有可替换的资源”。
 - [x] 风物志腰饰（2026-12-02）：`card.ini` 的 `MainType=5 / SubType=2` 单独归入
       类型“腰饰”，分类“风物志”，真实客户端共 103 条；模型是
       `obj\part\part_waist_*`（主要在 `obj_other.package`），入口写成

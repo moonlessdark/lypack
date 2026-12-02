@@ -234,9 +234,11 @@ def clear_asset_index(res_dir: str | Path | None = None) -> None:
     with _INDEX_LOCK:
         if res_dir is None:
             _INDEX_CACHE.clear()
+            _WEAPON_EFFECT_CACHE.clear()
             return
         key = os.path.normcase(os.path.abspath(str(res_dir)))
         _INDEX_CACHE.pop(key, None)
+        _WEAPON_EFFECT_CACHE.pop(key, None)
 
 
 def find_asset_exact(res_dir: Path, rel: str) -> tuple[str, int, int, int] | None:
@@ -304,6 +306,68 @@ def _normalize_asset_path(value: str) -> str:
     return path
 
 
+# 武器模型别名表：真实客户端的 card.ini 只给“武器外观键”
+# （如 墨子剑鞘 -> sword_card_039），实际模型写在
+# res\ini\effect\playerweapon\weapon_*.ini 的 [段名] Model= 里。
+# 只按文件名找 .xmod 会漏掉这批“逻辑名 != 文件名”的武器。
+_WEAPON_EFFECT_PREFIX = "res\\ini\\effect\\playerweapon\\"
+_WEAPON_EFFECT_CACHE: dict[str, tuple[object, dict[str, str]]] = {}
+
+
+def _parse_weapon_effect_models(text: str) -> dict[str, str]:
+    """解析 weapon_*.ini 的 ``[段名] -> Model=``；只保留有模型的行。"""
+    models: dict[str, str] = {}
+    section = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith((";", "#")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip().lower()
+            continue
+        key, sep, value = line.partition("=")
+        if not sep or not section or key.strip().lower() != "model":
+            continue
+        value = value.strip().strip('"').replace("/", "\\")
+        if value:
+            models.setdefault(section, value)
+    return models
+
+
+def weapon_effect_models(res_dir: str | Path) -> dict[str, str]:
+    """返回当前客户端的“武器外观键 -> 实际模型路径”映射。
+
+    映射文件体积很小（十几个 ini），但目录解析会对每个装备字段调用
+    ``resolve_model_path``，因此按包签名缓存；包更新后自动重建。
+    """
+    res_dir = Path(res_dir)
+    index = index_for(res_dir)
+    index.ensure()
+    key = os.path.normcase(os.path.abspath(str(res_dir)))
+    cached = _WEAPON_EFFECT_CACHE.get(key)
+    if cached is not None and cached[0] == index.signature:
+        return cached[1]
+
+    models: dict[str, str] = {}
+    votes: dict[str, dict[str, int]] = {}
+    for rel in index.names:
+        if not rel.startswith(_WEAPON_EFFECT_PREFIX) or not rel.endswith(".ini"):
+            continue
+        data = read_asset(res_dir, rel)
+        if not data:
+            continue
+        for name, path in _parse_weapon_effect_models(
+                data.decode("latin-1", "replace")).items():
+            counts = votes.setdefault(name, {})
+            counts[path] = counts.get(path, 0) + 1
+    # 少数键会同时出现在不同 weapon_*.ini（如 sword_card_072 在 1h/2h/8h），
+    # 取出现次数最多的映射；次数相同保留先读到的，避免依赖包内条目顺序。
+    for name, counts in votes.items():
+        models[name] = max(counts, key=counts.get)
+    _WEAPON_EFFECT_CACHE[key] = (index.signature, models)
+    return models
+
+
 _COMPOSITE_MODEL_RE = re.compile(r"^\s*Model\s*=\s*(.+?)\s*$", re.I | re.M)
 
 
@@ -326,6 +390,29 @@ def _resolve_composite_model(res_dir: Path, raw: str, kind: str,
     model = match.group(1).strip().strip('"')
     return (resolve_model_path(res_dir, model, kind, _depth=depth + 1)
             if model else "")
+
+
+def resolve_weapon_sheaths(res_dir: str | Path, value: str,
+                           kind: str = "Weapon") -> list[str]:
+    """返回某把武器在 playerweapon 映射里登记的鞘模型。
+
+    真实客户端把剑/刀鞘拆成独立模型（``[sword_card_039_sheath01]`` ->
+    ``sword_card_035_sheath01.xmod``）。换装只改主武器时，角色背后的鞘仍会
+    保持旧外观，所以武器部件需要把主模型和鞘一起配对。
+    """
+    stem = stem_of(_normalize_asset_path(value))
+    if not stem:
+        return []
+    models = weapon_effect_models(res_dir)
+    result: list[str] = []
+    for suffix in ("_sheath", "_sheath01", "_sheath02", "_sheath03"):
+        mapped = models.get(stem + suffix)
+        if not mapped:
+            continue
+        resolved = resolve_model_path(res_dir, mapped, kind)
+        if resolved and resolved not in result:
+            result.append(resolved)
+    return result
 
 
 def resolve_asset_path(res_dir: Path, value: str) -> str:
@@ -389,8 +476,28 @@ def resolve_model_path(res_dir: Path, value: str, kind: str = "",
                 return composite
 
     stem = stem_of(raw)
+    is_weapon = "weapon" in (kind or "").lower()
+    # 武器外观键优先查 playerweapon 映射：同一个名字可能既是逻辑键、又有
+    # 同名 .xmod 文件，但游戏实际加载的是映射里的 Model（如 card 191 的
+    # sword_card_035 -> sword_card_033）。不能先按文件名命中就返回。
+    mapped = ""
+    if is_weapon and _depth < 2:
+        mapped = weapon_effect_models(res_dir).get(stem, "")
+        if mapped:
+            resolved = resolve_model_path(res_dir, mapped, kind,
+                                          _depth=_depth + 1)
+            if resolved:
+                return resolved
+
     hits = [h for h in index_for(res_dir).model_hits(stem) if h]
-    if not hits:
-        return ""
-    unique = sorted(set(hits), key=lambda p: _hit_rank(p, kind))
-    return unique[0].replace("/", "\\")
+    if hits:
+        unique = sorted(set(hits), key=lambda p: _hit_rank(p, kind))
+        return unique[0].replace("/", "\\")
+
+    # 非武器部件 / 未标记 kind 的旧数据：直接文件找不到时再尝试映射。
+    if not mapped and _depth < 2:
+        mapped = weapon_effect_models(res_dir).get(stem, "")
+        if mapped:
+            return resolve_model_path(res_dir, mapped, kind,
+                                      _depth=_depth + 1)
+    return ""

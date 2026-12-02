@@ -27,7 +27,7 @@ from ly.core.dds import decode_dds  # noqa: E402
 from ly.core.history import SwapHistory, SwapRecord  # noqa: E402
 from ly.core.pck import PckPackage, WriteEntry, write_package  # noqa: E402
 from ly.core.modelplan import plan_model_pair  # noqa: E402
-from ly.core.respaths import (clear_asset_index, find_asset_exact,
+from ly.core.respaths import (clear_asset_index, decode_text, find_asset_exact,
                               read_asset, resolve_model_path)  # noqa: E402
 
 DEMO_RES = ROOT / "demo" / "demo_res"
@@ -801,14 +801,17 @@ def test_swap_filters() -> None:
 
     sword = swapper.ArtItem(
         key="w1", name="单剑", category="武器",
-        subcategory="风物志·武器", weapon_type="单剑")
+        subcategory="风物志·武器", weapon_type="单剑",
+        male_model="sword_w1", female_model="sword_w1")
     dual = swapper.ArtItem(
         key="w2", name="双剑", category="武器",
-        subcategory="风物志·武器", weapon_type="双剑")
+        subcategory="风物志·武器", weapon_type="双剑",
+        male_model="sword_w2", female_model="sword_w2")
     assert swapper.validate_pair(sword, sword) == ""
     assert "武器类型" in swapper.validate_pair(sword, dual)
     mount = swapper.ArtItem(
-        key="h1", name="战马", category="坐骑", subcategory="战马")
+        key="h1", name="战马", category="坐骑", subcategory="战马",
+        male_model="mount_h1", female_model="mount_h1")
     assert swapper.validate_pair(mount, mount) == ""
 
     # 风物志服装部件数不一致：目标缺头部时不能拿裤子/鞋子顶替帽子。
@@ -883,6 +886,160 @@ def test_card_icon() -> None:
         assert item.icon == r"res\gui\special\card\9.png", item.icon
         assert item.type_label == "风物志·服装", item.type_label
         print("card icon OK")
+
+
+def test_missing_model_items() -> None:
+    """模型指向不存在资源的条目：保留浏览，但明确拒绝换装。
+
+    这里用一个假的模型名，模拟“既没有真实文件、也没有 playerweapon 映射”
+    的旧条目；旧实现会生成空计划，界面只提示“没有可替换的资源”。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        valid_model = r"res\obj\weapon\sword_card_068\sword_card_068.xmod"
+        write_package(res / "obj_weapon.package", [
+            WriteEntry(valid_model, b"VALID-XMOD"),
+        ])
+        write_package(res / "gui_special.package", [
+            WriteEntry(r"res\gui\special\card\390.png", b"CARD-390"),
+            WriteEntry(r"res\gui\special\card\195.png", b"CARD-195"),
+        ])
+        clear_asset_index(res)
+
+        card = {
+            "390": {
+                "MainType": "1", "ItemType": "102", "SubType": "1",
+                "Name": "凤炎剑",
+                "MaleModelData": "Weapon,sword_card_068",
+                "FemaleModelData": "Weapon,sword_card_068",
+            },
+            "195": {
+                "MainType": "1", "ItemType": "102", "SubType": "1",
+                "Name": "墨子剑鞘",
+                "MaleModelData": "Weapon,sword_card_999",
+                "FemaleModelData": "Weapon,sword_card_999",
+            },
+        }
+        items, unresolved = catalog_mod._build_card_items(res, card, {}, {})
+        assert unresolved == 2, unresolved
+        by_key = {item.key: item for item in items}
+        valid = by_key["card:390"]
+        missing = by_key["card:195"]
+        assert valid.has_model
+        assert not missing.has_model
+        assert missing.missing_models == ["sword_card_999"], missing.missing_models
+        # 图标仍然保留，条目可以浏览。
+        assert missing.icon == r"res\gui\special\card\195.png"
+
+        assert swapper.validate_pair(valid, valid) == ""
+        forward = swapper.validate_pair(valid, missing)
+        assert "sword_card_999" in forward and "无法参与替换" in forward, forward
+        backward = swapper.validate_pair(missing, valid)
+        assert "sword_card_999" in backward and "无法参与替换" in backward, backward
+
+        cat = swapper.Catalog(res_dir=res, items=items, data_dir=res)
+        batch = swapper.plan_batch(cat, [(valid, missing)])
+        assert not batch.plans, batch.plans
+        assert batch.conflicts and "sword_card_999" in batch.conflicts[0]
+        clear_asset_index(res)
+        print("missing model items OK")
+
+
+def test_day_limited_removed() -> None:
+    """带“（N天）”的限时资源不能进入装备目录。"""
+    assert catalog_mod.is_day_limited("墨子剑鞘（1天）")
+    assert catalog_mod.is_day_limited("墨子剑鞘(30天)")
+    assert catalog_mod.is_day_limited("墨子剑鞘（7 天）")
+    assert not catalog_mod.is_day_limited("墨子剑鞘")
+    assert not catalog_mod.is_day_limited("墨子剑鞘（永久）")
+
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        shutil.copytree(DEMO_RES, res)
+        # load_catalog 会从 ini.package 重新提取 equipment.ini，必须改包内源文件。
+        pkg_path = res / "ini.package"
+        with PckPackage.open(pkg_path) as pkg:
+            entries = [(e.name, pkg.read_entry(e)) for e in pkg.entries]
+        equipment_name = r"res\share\item\equipment.ini"
+        text = next(decode_text(data) for name, data in entries
+                    if name == equipment_name)
+        text += (
+            "\r\n[TimedSheath]\r\n"
+            "Name=墨子剑鞘（1天）\r\n"
+            "QName=TimedSheath\r\n"
+            "FemaleModel=res\\obj\\char\\g_qingyi\\g_qingyi.xmod\r\n"
+            "EquipType=Cloth\r\n"
+            "\r\n[PermanentSheath]\r\n"
+            "Name=墨子剑鞘\r\n"
+            "QName=PermanentSheath\r\n"
+            "FemaleModel=res\\obj\\char\\g_qingyi\\g_qingyi.xmod\r\n"
+            "EquipType=Cloth\r\n"
+        )
+        write_package(pkg_path, [
+            WriteEntry(name, text.encode("utf-8") if name == equipment_name
+                       else data)
+            for name, data in entries
+        ])
+        clear_asset_index(res)
+        cat = swapper.load_catalog(res)
+        labels = [it.label for it in cat.items]
+        assert "墨子剑鞘（1天）" not in labels, labels
+        assert "墨子剑鞘" in labels, labels
+        assert any("天数限制" in w for w in cat.warnings), cat.warnings
+        clear_asset_index(res)
+        print("day limited resources OK")
+
+
+def test_weapon_effect_alias() -> None:
+    """card.ini 只给逻辑名时，按 playerweapon 的 Model= 映射到真实模型。"""
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        model = r"res\obj\weapon\sword_card_035\sword_card_035.xmod"
+        model_033 = r"res\obj\weapon\sword_card_033\sword_card_033.xmod"
+        sheath = r"res\obj\weapon\sword_card_035_sheath01\sword_card_035_sheath01.xmod"
+        write_package(res / "obj_weapon.package", [
+            WriteEntry(model, b"MODEL"),
+            WriteEntry(model_033, b"MODEL-033"),
+            WriteEntry(sheath, b"SHEATH"),
+        ])
+        weapon_ini = (
+            "[sword_card_039]\r\n"
+            "Model=obj\\weapon\\sword_card_035\\sword_card_035.xmod\r\n"
+            "[sword_card_035]\r\n"
+            "Model=obj\\weapon\\sword_card_033\\sword_card_033.xmod\r\n"
+            "[sword_card_039_sheath01]\r\n"
+            "Model=obj\\weapon\\sword_card_035_sheath01\\sword_card_035_sheath01.xmod\r\n"
+        )
+        write_package(res / "ini.package", [
+            WriteEntry(r"res\ini\effect\playerweapon\weapon_2h.ini",
+                       weapon_ini.encode("latin-1")),
+        ])
+        clear_asset_index(res)
+
+        assert resolve_model_path(res, "sword_card_039", "Weapon") == model
+        # 同名文件存在时也以映射为准：card 191 的 sword_card_035 实际是 033。
+        assert resolve_model_path(res, "sword_card_035", "Weapon") == model_033
+        assert resolve_model_path(res, model, "Weapon") == model
+
+        # 映射文件变化后，缓存按包签名失效并重新读取。
+        weapon_ini2 = weapon_ini.replace(
+            "obj\\weapon\\sword_card_035\\sword_card_035.xmod",
+            "obj\\weapon\\sword_card_068\\sword_card_068.xmod")
+        write_package(res / "obj_weapon.package", [
+            WriteEntry(r"res\obj\weapon\sword_card_068\sword_card_068.xmod",
+                       b"MODEL-068"),
+        ])
+        write_package(res / "ini.package", [
+            WriteEntry(r"res\ini\effect\playerweapon\weapon_2h.ini",
+                       weapon_ini2.encode("latin-1")),
+        ])
+        clear_asset_index(res)
+        assert resolve_model_path(res, "sword_card_039", "Weapon") == (
+            r"res\obj\weapon\sword_card_068\sword_card_068.xmod")
+        clear_asset_index(res)
+        print("weapon effect alias OK")
 
 
 def test_waist_ornaments() -> None:
@@ -1318,6 +1475,9 @@ def main() -> None:
     test_restore_blocks_stale()
     test_swap_filters()
     test_card_icon()
+    test_missing_model_items()
+    test_day_limited_removed()
+    test_weapon_effect_alias()
     test_waist_ornaments()
     test_card_effect_xml()
     test_waist_effect_swap()
