@@ -17,15 +17,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
 from . import backup as backup_util
-from . import backupmeta
+from . import backupmeta, effectplan
 from .history import SwapRecord
 from .pck import PckPackage, WriteEntry, rewrite_package
-from .respaths import clear_asset_index, find_asset_exact
+from .respaths import clear_asset_index, decode_text, find_asset_exact
 
 
 class RecoverError(Exception):
@@ -60,6 +60,102 @@ def entry_names(record: SwapRecord) -> list[str]:
     return names
 
 
+def package_scope(packages: list[Path]) -> tuple[set[str], set[str]]:
+    """返回 (包绝对路径小写, 包名小写)，供恢复窗口判断记录归属。"""
+    paths = {str(Path(package)).lower() for package in packages}
+    names = {Path(package).name.lower() for package in packages}
+    return paths, names
+
+
+def record_touches_packages(res_dir: str | Path, record: SwapRecord,
+                            packages: list[Path]) -> bool:
+    """记录是否修改了这些包里的条目，或声明使用了这些包。"""
+    paths, names = package_scope(packages)
+    for dst, _src in record.replacements:
+        hit = find_asset_exact(res_dir, dst)
+        if hit is not None and str(Path(hit[0])).lower() in paths:
+            return True
+    if record.packages:
+        return bool({name.lower() for name in record.packages} & names)
+    return False
+
+
+def affected_source_keys(res_dir: str | Path, records: list[SwapRecord],
+                         packages: list[Path]) -> set[str]:
+    """返回所有（含被覆盖的旧记录）涉及这些包的装备键。
+
+    只看当前记录会漏掉“同一装备先改模型、后又只改特效”的旧记录，
+    导致恢复资源包后旧记录继续残留。
+    """
+    return {record.source_key for record in records
+            if record.status == "active"
+            and record_touches_packages(res_dir, record, packages)}
+
+
+def dst_names_for_packages(res_dir: str | Path, records: list[SwapRecord],
+                           packages: list[Path]) -> set[str]:
+    """收集这些包内会被恢复的条目名（含被覆盖的旧记录）。"""
+    paths, _names = package_scope(packages)
+    names: set[str] = set()
+    for record in records:
+        for dst, _src in record.replacements:
+            hit = find_asset_exact(res_dir, dst)
+            if hit is not None and str(Path(hit[0])).lower() in paths:
+                names.add(_norm(dst))
+    return names
+
+
+def outside_record(res_dir: str | Path, record: SwapRecord,
+                   packages: list[Path]) -> SwapRecord | None:
+    """裁剪出记录中不属于这些包的条目，用于恢复资源包后继续回滚。"""
+    paths, _names = package_scope(packages)
+
+    def outside(path: str) -> bool:
+        hit = find_asset_exact(res_dir, path)
+        if hit is None:
+            return True
+        return str(Path(hit[0])).lower() not in paths
+
+    replacements = [(dst, src) for dst, src in record.replacements
+                    if outside(dst)]
+    if not replacements:
+        return None
+    patches = [patch for patch in record.effect_patches
+               if outside(str(patch.get("path", "")))]
+    return replace(record, replacements=replacements,
+                   effect_patches=patches)
+
+
+def _claims(record: SwapRecord) -> dict[str, set[str] | None]:
+    """按包内条目名汇总记录的占用范围。
+
+    整套外观武技的记录带 ``effect_patches``，恢复时只按 ``originals`` 里的
+    块名逐个回滚，不会覆盖整个 ``actioneffect.xml``；因此这类记录只占用
+    这些块（值为集合）。没有补块数据的记录（旧记录 / ``card-effect:``）
+    仍视为独占整个条目（值为 ``None``），保守判为冲突。
+    """
+    claims: dict[str, set[str] | None] = {}
+    for dst, _src in record.replacements:
+        key = _norm(dst)
+        if not key:
+            continue
+        patch = next(
+            (item for item in getattr(record, "effect_patches", [])
+             if isinstance(item, dict)
+             and _norm(str(item.get("path", ""))) == key
+             and isinstance(item.get("originals"), dict)),
+            None)
+        blocks = ({_norm(str(name)) for name in patch["originals"]}
+                  if patch is not None else None)
+        if blocks is None:
+            claims[key] = None
+        elif key not in claims:
+            claims[key] = set(blocks)
+        elif claims[key] is not None:
+            claims[key].update(blocks)
+    return claims
+
+
 def find_conflicts(
     record: SwapRecord,
     current_records: list[SwapRecord],
@@ -67,20 +163,26 @@ def find_conflicts(
     """找出与 ``record`` 争用同一条目的其他“当前”记录。
 
     同一装备的旧记录不算冲突（恢复时会一起清理）；只比较其他装备。
+    对 ``actioneffect.xml`` 这类被多条记录分段修改的文件，只有改到同一段
+    才算冲突，避免不同外观武技的记录互相卡住、谁都无法恢复。
     返回 ``[(冲突记录, 冲突条目名), ...]``。
     """
-    wanted = {_norm(name): name for name in entry_names(record)}
+    display = {_norm(name): name for name in entry_names(record)}
+    wanted = _claims(record)
     conflicts: list[tuple[SwapRecord, list[str]]] = []
     for other in current_records:
         if other.source_key == record.source_key:
             continue
         shared: list[str] = []
-        seen: set[str] = set()
-        for dst, _src in other.replacements:
-            key = _norm(dst)
-            if key in wanted and key not in seen:
-                seen.add(key)
-                shared.append(wanted[key])
+        for key, other_blocks in _claims(other).items():
+            if key not in wanted:
+                continue
+            own_blocks = wanted[key]
+            # 任一方独占整个条目（None），或改到同一特效块，才算冲突。
+            if (own_blocks is not None and other_blocks is not None
+                    and not (own_blocks & other_blocks)):
+                continue
+            shared.append(display.get(key, key))
         if shared:
             conflicts.append((other, shared))
     return conflicts
@@ -148,11 +250,33 @@ def _restore_package(
     try:
         current_by_key = {_norm(e.name): e for e in current.entries}
         original_by_key = {_norm(e.name): e for e in original.entries}
+        # 整套外观武技只回滚记录里的默认特效块，不把整个 actioneffect.xml
+        # 覆盖成 orig_bak 版本，避免连带撤销其它卡牌/装备的特效修改。
+        effect_patches = {
+            _norm(str(patch.get("path", ""))): patch
+            for patch in getattr(record, "effect_patches", [])
+            if isinstance(patch, dict) and patch.get("path")
+        }
 
         for name in names:
             key = _norm(name)
             current_entry = current_by_key.get(key)
             original_entry = original_by_key.get(key)
+            patch = effect_patches.get(key)
+            if patch is not None and current_entry is not None:
+                try:
+                    text, changed = effectplan.revert_style_effects(
+                        decode_text(current.read_entry(current_entry)),
+                        patch.get("originals") or {})
+                except Exception:  # noqa: BLE001 - 解析失败时退回整条目恢复
+                    pass
+                else:
+                    if changed:
+                        restore_map[current_entry.index] = text.encode("utf-8")
+                        restored.append(current_entry.name)
+                    else:
+                        skipped.append(name)
+                    continue
             if current_entry is None and original_entry is None:
                 # 当年替换时包内就没有这个条目，无需恢复
                 skipped.append(name)

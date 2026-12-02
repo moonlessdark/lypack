@@ -28,6 +28,11 @@ from .catalog import WEAPON_TYPES
 from .swapper import ArtItem
 
 
+def _norm_path(path: str) -> str:
+    """包内条目名比较用：反斜杠 + 小写。"""
+    return (path or "").replace("/", "\\").lower()
+
+
 def normalize_dir(path: str | Path) -> str:
     """把 res 目录规范化为可用于配置键的字符串（Windows 下忽略大小写）。"""
     try:
@@ -75,6 +80,10 @@ class SwapRecord:
     status: str = "active"
     pending_reason: str = ""
     packages: list[str] = field(default_factory=list)
+    # “整套外观武技”的原始默认特效块，用于只回滚该风格，不影响其它卡牌特效。
+    effect_patches: list[dict] = field(default_factory=list)
+    # 本条记录使用的特效模式（card / persistent / style），供重新应用时做默认值。
+    effect_mode: str = ""
 
     @property
     def category(self) -> str:
@@ -105,6 +114,8 @@ class SwapRecord:
             "status": self.status,
             "pending_reason": self.pending_reason,
             "packages": list(self.packages),
+            "effect_patches": self.effect_patches,
+            "effect_mode": self.effect_mode,
         }
 
     @classmethod
@@ -113,6 +124,18 @@ class SwapRecord:
         for pair in raw.get("replacements") or []:
             if isinstance(pair, (list, tuple)) and len(pair) == 2:
                 replacements.append((str(pair[0]), str(pair[1])))
+        effect_patches = []
+        for patch in raw.get("effect_patches") or []:
+            if not isinstance(patch, dict):
+                continue
+            originals = patch.get("originals")
+            if not isinstance(originals, dict):
+                continue
+            effect_patches.append({
+                "path": str(patch.get("path", "")),
+                "style": str(patch.get("style", "")),
+                "originals": {str(k): str(v) for k, v in originals.items()},
+            })
         return cls(
             source_key=str(raw.get("source_key", "")),
             source_label=str(raw.get("source_label", "")),
@@ -129,6 +152,8 @@ class SwapRecord:
             status=str(raw.get("status", "active") or "active"),
             pending_reason=str(raw.get("pending_reason", "")),
             packages=[str(name) for name in (raw.get("packages") or [])],
+            effect_patches=effect_patches,
+            effect_mode=str(raw.get("effect_mode", "")),
         )
 
 
@@ -195,11 +220,13 @@ class SwapHistory:
         backup: str = "",
         replacements: list[tuple[str, str]] | None = None,
         packages: list[str] | None = None,
+        effect_patches: list[dict] | None = None,
+        effect_mode: str = "",
     ) -> SwapRecord:
         """追加一条操作记录：source 被替换成 target。"""
         return self.add_batch(
             res_dir,
-            [(source, target, replaced, replacements)],
+            [(source, target, replaced, replacements, effect_patches, effect_mode)],
             backup=backup,
             packages=packages,
         )[0]
@@ -207,8 +234,7 @@ class SwapHistory:
     def add_batch(
         self,
         res_dir: str | Path,
-        entries: list[tuple[ArtItem, ArtItem, int,
-                            list[tuple[str, str]] | None]],
+        entries: list[tuple],
         *,
         backup: str = "",
         batch: str = "",
@@ -217,7 +243,8 @@ class SwapHistory:
     ) -> list[SwapRecord]:
         """追加一整批换装记录，共用同一份备份与批次号。
 
-        ``entries`` 为 ``(source, target, replaced, replacements)`` 列表；
+        ``entries`` 每项为 ``(source, target, replaced, replacements)``，
+        可额外带第 5 项 ``effect_patches``（整套外观武技的回滚数据）；
         一次保存写盘，界面上可以按批次归组，回退该备份时会整批丢弃。
         """
         if not entries:
@@ -226,7 +253,10 @@ class SwapHistory:
         batch_id = batch or now.strftime("%Y%m%d_%H%M%S_%f")
         time_text = now.strftime("%Y-%m-%d %H:%M:%S")
         records: list[SwapRecord] = []
-        for order, (source, target, replaced, replacements) in enumerate(entries):
+        for order, entry in enumerate(entries):
+            source, target, replaced, replacements = entry[:4]
+            effect_patches = entry[4] if len(entry) > 4 else None
+            effect_mode = entry[5] if len(entry) > 5 else ""
             own_packages = (entry_packages[order]
                             if entry_packages and order < len(entry_packages)
                             else packages)
@@ -244,6 +274,8 @@ class SwapHistory:
                 batch=batch_id,
                 batch_size=len(entries),
                 packages=list(own_packages or []),
+                effect_patches=list(effect_patches or []),
+                effect_mode=str(effect_mode or ""),
             ))
         key = normalize_dir(res_dir)
         items = list(self._data.get(key, []))
@@ -325,12 +357,24 @@ class SwapHistory:
                 kept.append(raw)
                 continue
             pairs = raw.get("replacements") or []
+            dropped = [
+                str(pair[0]) for pair in pairs
+                if isinstance(pair, (list, tuple)) and len(pair) == 2
+                and predicate(str(pair[0]))]
             remain = [pair for pair in pairs
                       if not (isinstance(pair, (list, tuple)) and len(pair) == 2
                               and predicate(str(pair[0])))]
             if len(remain) != len(pairs):
                 removed += len(pairs) - len(remain)
                 raw["replacements"] = remain
+                # 条目被整包恢复/裁剪后，对应的外观特效回滚数据也不再需要。
+                if dropped and raw.get("effect_patches"):
+                    drop_keys = {_norm_path(path) for path in dropped}
+                    raw["effect_patches"] = [
+                        patch for patch in raw["effect_patches"]
+                        if isinstance(patch, dict)
+                        and _norm_path(str(patch.get("path", "")))
+                        not in drop_keys]
                 try:
                     raw["replaced"] = max(
                         0, int(raw.get("replaced", 0) or 0)

@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from . import appearance
 from .cache import (
     CATALOG_CACHE_SCHEMA,
     cache_key,
@@ -466,6 +467,9 @@ class ArtItem:
     # card<段号> 动作特效（例如冰晶莲华的 light_move_1395 莲花）。
     model_effect: str = ""
     action_effects: list[str] = field(default_factory=list)
+    # 外观武技书风格 ID（如 2005 = 金顶绵掌·莲华）；没有映射时为空。
+    appearance_style: str = ""
+    appearance_style_label: str = ""
     # equipment.ini 的原始 [段名]；attire_origin.ini 白名单有时用段名而不是 QName。
     source_section: str = ""
     # 数据里引用、但资源包中找不到的模型名。界面用它在列表和详情里标注
@@ -499,7 +503,8 @@ class ArtItem:
             (self.name, self.key, self.model, self.icon,
              self.category, self.subcategory,
              self.identity_group, self.identity_subgroup,
-             self.detail_type, self.effect_label)).lower()
+             self.detail_type, self.effect_label,
+             self.appearance_label)).lower()
 
     def matches(self, text: str) -> bool:
         return text in self._search
@@ -514,6 +519,11 @@ class ArtItem:
             if name and name not in names:
                 names.append(name)
         return "、".join(names)
+
+    @property
+    def appearance_label(self) -> str:
+        """外观武技风格名；没有映射时为空串。"""
+        return self.appearance_style_label
 
     @property
     def type_label(self) -> str:
@@ -1089,6 +1099,12 @@ def _build_equipment_items(res_dir: Path, equipment: dict[str, dict[str, str]],
         display_type = kind
         if category == CATEGORY_CLOTHING:
             display_type = f"身份装·{identity_group or '其他'}"
+        appearance_style = (
+            appearance.style_for_item_key(qname.lower(), res_dir)
+            or appearance.style_for_item_key(section.lower(), res_dir))
+        appearance_style_label = (
+            appearance.style_label(appearance_style, res_dir)
+            if appearance_style else "")
         items.append(ArtItem(
             key=qname.lower(), name=name or qname, qname=qname,
             art_pack=values.get("ArtPack", ""), equip_type=display_type,
@@ -1099,6 +1115,8 @@ def _build_equipment_items(res_dir: Path, equipment: dict[str, dict[str, str]],
             category=category, subcategory=subcategory,
             identity_group=identity_group, identity_tier=star_tier,
             source_section=section, missing_models=missing_models,
+            appearance_style=appearance_style,
+            appearance_style_label=appearance_style_label,
         ))
     return items, unresolved
 
@@ -1222,6 +1240,11 @@ def _build_card_items(res_dir: Path, card: dict[str, dict[str, str]],
                            stem_of(male_model), stem_of(female_model), stem_of(male_icon)])
         name = _display_name(values.get("Name", "").strip(), strings,
                              candidates, model_stem)
+        appearance_style = appearance.style_for_item_key(
+            f"card:{section.lower()}", res_dir)
+        appearance_style_label = (
+            appearance.style_label(appearance_style, res_dir)
+            if appearance_style else "")
         items.append(ArtItem(
             key=f"card:{section.lower()}", name=name or section,
             qname=section, art_pack=values.get("ConfigID", ""),
@@ -1234,6 +1257,8 @@ def _build_card_items(res_dir: Path, card: dict[str, dict[str, str]],
             model_effect=model_effect,
             action_effects=list(action_effects.get(section, [])),
             missing_models=missing_models,
+            appearance_style=appearance_style,
+            appearance_style_label=appearance_style_label,
         ))
     return items, unresolved
 

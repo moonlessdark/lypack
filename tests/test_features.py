@@ -20,7 +20,8 @@ _META_TMP = tempfile.mkdtemp(prefix="lypack_test_meta_")
 os.environ["LYPACK_CACHE_DIR"] = _CACHE_TMP
 os.environ["LYPACK_META_DIR"] = _META_TMP
 
-from ly.core import backup, backupmeta, effectplan, recover, swapper  # noqa: E402
+from ly.core import (appearance, backup, backupmeta, effectplan, recover,
+                     swapper)  # noqa: E402
 from ly.core import catalog as catalog_mod  # noqa: E402
 from ly.core.config import Config  # noqa: E402
 from ly.core.dds import decode_dds  # noqa: E402
@@ -452,6 +453,93 @@ def test_restore_in_res() -> None:
         print("restore in res OK")
 
 
+def test_style_effect_restore() -> None:
+    """整套外观武技恢复只回滚 CS_* 块，不覆盖其它 actioneffect 修改。"""
+    xml = (
+        "<Effect>\n"
+        '\t<EffectItem Name="CS_em_jdmz01" ActionEndDelete="false">\n'
+        '\t\t<SubEffect Type="1" Self="true" Model="CS_em_jdmz01_ysf" '
+        'Loop="false"/>\n'
+        "\t</EffectItem>\n"
+        '\t<EffectItem Name="fwz_CS_em_jdmz01" ActionEndDelete="false">\n'
+        '\t\t<SubEffect Type="1" Self="true" Model="light_move_1380a_ys" '
+        'Loop="false"/>\n'
+        "\t</EffectItem>\n"
+        '\t<EffectItem Name="card649" ActionEndDelete="true">\n'
+        '\t\t<SubEffect Type="0" Model="light_move_1395"/>\n'
+        "\t</EffectItem>\n"
+        "</Effect>\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        pkg = res / "ini.package"
+        path = effectplan.ACTION_EFFECT_PATH
+        write_package(pkg, [
+            WriteEntry(path, xml.encode("utf-8")),
+            WriteEntry(r"res\other.txt", b"keep"),
+        ])
+        backup.ensure_original(pkg)
+
+        new_xml, changed, originals = effectplan.apply_style_effects(xml, "2005")
+        assert changed and originals
+        write_package(pkg, [
+            WriteEntry(path, new_xml.encode("utf-8")),
+            WriteEntry(r"res\other.txt", b"keep"),
+        ])
+        backupmeta.record_written(pkg)
+
+        rec = SwapRecord(
+            source_key="card:649", source_label="冰晶莲华",
+            replacements=[(path, "style:2005")],
+            effect_patches=[{
+                "path": path, "style": "2005", "originals": originals}])
+        roundtrip = SwapRecord.from_dict(rec.to_dict())
+        assert (roundtrip.effect_patches[0]["originals"]["CS_em_jdmz01"]
+                == originals["CS_em_jdmz01"])
+        result = recover.restore_record(pkg, rec)
+        assert result.restored, result
+        restored = decode_text(read_asset(res, path) or b"")
+        blocks = effectplan.effect_blocks(restored)
+        assert "CS_em_jdmz01_ysf" in blocks["CS_em_jdmz01"]
+        assert "light_move_1395" in blocks["card649"]
+        print("style effect restore OK")
+
+
+def test_style_conflict_scope() -> None:
+    """不同外观武技改的是同一文件的不同特效块，不应互相阻塞恢复。"""
+    path = effectplan.ACTION_EFFECT_PATH
+    style_a = SwapRecord(
+        source_key="card:195", source_label="墨子剑鞘",
+        replacements=[(path, "style:2021")],
+        effect_patches=[{
+            "path": path, "style": "2021",
+            "originals": {"wuji_CS_em_ynjf01": "<a/>"}}])
+    style_b = SwapRecord(
+        source_key="card:1651", source_label="粉黛留香",
+        replacements=[(path, "style:2005")],
+        effect_patches=[{
+            "path": path, "style": "2005",
+            "originals": {"CS_em_jdmz01": "<b/>"}}])
+    assert not recover.find_conflicts(style_a, [style_a, style_b])
+
+    # 改到同一个特效块：恢复任一条都会覆盖另一条，仍应判冲突
+    style_c = SwapRecord(
+        source_key="card:999", source_label="其它",
+        replacements=[(path, "style:2021")],
+        effect_patches=[{
+            "path": path, "style": "2021",
+            "originals": {"wuji_CS_em_ynjf01": "<c/>"}}])
+    conflicts = recover.find_conflicts(style_a, [style_a, style_c])
+    assert len(conflicts) == 1 and conflicts[0][0].source_key == "card:999"
+
+    # 没有补块数据（旧记录 / card 特效）仍视为独占整个文件
+    whole = SwapRecord(source_key="card:1", source_label="旧记录",
+                       replacements=[(path, "card-effect:card1")])
+    assert recover.find_conflicts(style_a, [style_a, whole])
+    print("style conflict scope OK")
+
+
 def test_batch_conflict() -> None:
     """两组修改争用同一个目标条目时，应被识别为冲突。"""
     # 两件装备共用同一个模型条目，却要改成不同外观 -> 目标条目冲突
@@ -734,6 +822,52 @@ def test_restore_record() -> None:
         conflicts = recover.find_conflicts(shared_a, [shared_a, shared_b])
         assert len(conflicts) == 1 and conflicts[0][0].source_key == "b"
         print("restore record OK")
+
+
+def test_restore_package_scope() -> None:
+    """恢复资源包时，要能定位被覆盖的旧记录和其他包里的关联特效。"""
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        weapon = res / "obj_weapon.package"
+        ini = res / "ini.package"
+        w_dst = r"res\obj\weapon\w\w.xmod"
+        effect_dst = effectplan.ACTION_EFFECT_PATH
+        write_package(weapon, [WriteEntry(w_dst, b"W")])
+        write_package(ini, [WriteEntry(effect_dst, b"<Effect></Effect>")])
+        clear_asset_index(res)
+
+        old = SwapRecord(
+            source_key="card:195", source_label="墨子剑鞘",
+            replacements=[(w_dst, "old-src")])
+        current = SwapRecord(
+            source_key="card:195", source_label="墨子剑鞘",
+            target_key="card:1689", target_label="玉裁春",
+            replacements=[(effect_dst, "style:2021")],
+            packages=["ini.package", "obj_weapon.package"],
+            effect_patches=[{
+                "path": effect_dst, "style": "2021",
+                "originals": {"wuji_CS_em_ynjf01": "<old/>"}}])
+        other = SwapRecord(
+            source_key="card:1651", source_label="粉黛留香",
+            replacements=[(effect_dst, "style:2005")],
+            packages=["ini.package"])
+
+        records = [old, current, other]
+        assert recover.affected_source_keys(
+            res, records, [weapon]) == {"card:195"}
+        assert recover.dst_names_for_packages(
+            res, records, [weapon]) == {
+                w_dst.replace("/", "\\").lower()}
+        assert not recover.record_touches_packages(res, other, [weapon])
+
+        outside = recover.outside_record(res, current, [weapon])
+        assert outside is not None
+        assert [dst for dst, _src in outside.replacements] == [effect_dst]
+        assert outside.effect_patches[0]["style"] == "2021"
+        assert recover.outside_record(res, old, [weapon]) is None
+        clear_asset_index(res)
+    print("restore package scope OK")
 
 
 def test_restore_blocks_stale() -> None:
@@ -1151,6 +1285,185 @@ def test_card_effect_xml() -> None:
     print("card effect xml OK")
 
 
+def test_style_effect_xml() -> None:
+    """整套外观武技：只替换原默认块，保留其它 EffectItem，并能精确回滚。"""
+    xml = (
+        "<Effect>\n"
+        '\t<EffectItem Name="CS_em_jdmz01" ActionEndDelete="false">\n'
+        '\t\t<SubEffect Type="1" Self="true" Model="CS_em_jdmz01_ysf" '
+        'Loop="false"/>\n'
+        "\t</EffectItem>\n"
+        '\t<EffectItem Name="fwz_CS_em_jdmz01" ActionEndDelete="false">\n'
+        '\t\t<SubEffect Type="1" Self="true" Model="light_move_1380a_ys" '
+        'Loop="false"/>\n'
+        "\t</EffectItem>\n"
+        '\t<EffectItem Name="card649" ActionEndDelete="true">\n'
+        '\t\t<SubEffect Type="0" Model="light_move_1395"/>\n'
+        "\t</EffectItem>\n"
+        "</Effect>\n"
+    )
+    new, changed, originals = effectplan.apply_style_effects(xml, "2005")
+    assert changed and set(originals) == {"CS_em_jdmz01"}
+    blocks = effectplan.effect_blocks(new)
+    assert "light_move_1380a_ys" in blocks["CS_em_jdmz01"]
+    assert "light_move_1395" in blocks["card649"]
+
+    reverted, changed = effectplan.revert_style_effects(new, originals)
+    assert changed and reverted == xml
+
+    same, changed, empty = effectplan.apply_style_effects(xml, "9999")
+    assert not changed and not empty and same == xml
+    print("style effect xml OK")
+
+
+def test_style_sword_2021() -> None:
+    """第二套外观：谪仙剑法·春翠（2021），玉裁春 card 1689。"""
+    xml = (
+        "<Effect>\n"
+        '\t<EffectItem Name="wuji_CS_em_ynjf01" ActionEndDelete="false">\n'
+        '\t\t<SubEffect Type="1" Self="true" Model="light_move_1134a_ys" '
+        'Loop="false"/>\n'
+        "\t</EffectItem>\n"
+        '\t<EffectItem Name="fwz_CS_em_ynjf01" ActionEndDelete="false">\n'
+        '\t\t<SubEffect Type="1" Self="true" Model="light_move_1641_01" '
+        'Loop="false"/>\n'
+        "\t</EffectItem>\n"
+        '\t<EffectItem Name="wuji_CS_em_ynjf08_1" ActionEndDelete="false">\n'
+        '\t\t<SubEffect Type="1" Self="true" Model="light_move_1134h_ys01" '
+        'Loop="false"/>\n'
+        "\t</EffectItem>\n"
+        '\t<EffectItem Name="fwz_CS_em_ynjf08a" ActionEndDelete="false">\n'
+        '\t\t<SubEffect Type="1" Self="true" Model="light_move_1641h_ys01" '
+        'Loop="false"/>\n'
+        "\t</EffectItem>\n"
+        "</Effect>\n"
+    )
+    new, changed, originals = effectplan.apply_style_effects(xml, "2021")
+    assert changed and set(originals) == {
+        "wuji_CS_em_ynjf01", "wuji_CS_em_ynjf08_1"}
+    blocks = effectplan.effect_blocks(new)
+    assert "light_move_1641_01" in blocks["wuji_CS_em_ynjf01"]
+    assert "light_move_1641h_ys01" in blocks["wuji_CS_em_ynjf08_1"]
+    reverted, changed = effectplan.revert_style_effects(new, originals)
+    assert changed and reverted == xml
+    assert "谪仙剑法" in appearance.style_label("2021")
+    print("style sword 2021 OK")
+
+
+def test_merge_style_patches() -> None:
+    """补充映射后再次应用时，应把旧记录里的原始块并进新记录。"""
+    plan = swapper.SwapPlan(
+        package=Path("unused"),
+        replacements=[("actioneffect.xml", "style:2021")],
+        style_id="2021",
+        effect_patches=[{
+            "path": "actioneffect.xml",
+            "style": "2021",
+            "originals": {"wuji_CS_em_ynjf08_1": "new-08"},
+        }])
+    old = [
+        {"path": "actioneffect.xml", "style": "2021",
+         "originals": {"wuji_CS_em_ynjf01": "old-01"}},
+        {"path": "actioneffect.xml", "style": "2005",
+         "originals": {"CS_em_jdmz01": "other-style"}},
+    ]
+    swapper.merge_style_patches(plan, old)
+    assert plan.effect_patches[0]["originals"] == {
+        "wuji_CS_em_ynjf08_1": "new-08",
+        "wuji_CS_em_ynjf01": "old-01",
+    }
+    print("merge style patches OK")
+
+
+def test_dynamic_style_discovery() -> None:
+    """wuji.ini + actioneffect.xml 应能自动发现未内置的外观风格。"""
+    wuji = (
+        "[wuji_skill_waiguan]\r\n"
+        "CS_demo_abc01=9999\r\n"
+        "CS_demo_abc02=9999\r\n"
+    )
+    effects = (
+        "<Effect>\r\n"
+        '<EffectItem Name="CS_demo_abc01"></EffectItem>\r\n'
+        '<EffectItem Name="CS_demo_abc02"></EffectItem>\r\n'
+        '<EffectItem Name="fwz_CS_demo_abc01"></EffectItem>\r\n'
+        '<EffectItem Name="fwz_CS_demo_abc02"></EffectItem>\r\n'
+        "</Effect>\r\n"
+    )
+    tool = (
+        "[book_fwz_demo9999]\r\n"
+        "WuJiIndex=9999\r\n"
+        "UseCondition=1\r\n"
+    )
+    conditions = (
+        "[1]\r\n"
+        "Name=CardRec\r\n"
+        "Para1=123\r\n"
+    )
+    strings = "book_fwz_demo9999=演示风格\r\n"
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        write_package(res / "share.package", [
+            WriteEntry(appearance.WUJI_PATH, wuji.encode("gbk")),
+            WriteEntry(r"res\ini\effect\effectcontent\actioneffect.xml",
+                       effects.encode("utf-8")),
+            WriteEntry(appearance.TOOL_ITEM_PATH, tool.encode("gbk")),
+            WriteEntry(appearance.CONDITION_PATH, conditions.encode("gbk")),
+            WriteEntry(appearance.STRINGNAME_PATH, strings.encode("utf-8")),
+        ])
+        clear_asset_index(res)
+        styles = appearance.styles_for_res(res)
+        style = styles.get("9999")
+        assert style is not None
+        assert style.label == "演示风格"
+        assert not style.verified
+        assert (style.matched, style.total, style.effect_count) == (2, 2, 2)
+        assert appearance.style_for_item_key("card:123", res) == "9999"
+        clear_asset_index(res)
+    print("dynamic style discovery OK")
+
+
+def test_appearance_card_resolver() -> None:
+    """外观书 UseCondition=CardRec 应能自动解析出 card:<ID> -> style。"""
+    tool = (
+        "[book_fwz_CS_em_jdmz01]\r\n"
+        "WuJiIndex=2005\r\n"
+        "UseCondition=201790\r\n"
+        "\r\n"
+        "[book_fwz_CS_em_ynjf2021]\r\n"
+        "WuJiIndex=2021\r\n"
+        "UseCondition=203616\r\n"
+    )
+    conditions = (
+        "[201790]\r\n"
+        "Type=8\r\n"
+        "Name=CardRec\r\n"
+        "Para1=649\r\n"
+        "min=1\r\n"
+        "\r\n"
+        "[203616]\r\n"
+        "Type=8\r\n"
+        "Name=CardRec\r\n"
+        "Para1=1689\r\n"
+        "min=1\r\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        write_package(res / "share.package", [
+            WriteEntry(appearance.TOOL_ITEM_PATH, tool.encode("gbk")),
+            WriteEntry(appearance.CONDITION_PATH, conditions.encode("gbk")),
+        ])
+        clear_asset_index(res)
+        mapping = appearance.discovered_item_styles(res)
+        assert mapping.get("card:649") == "2005"
+        assert mapping.get("card:1689") == "2021"
+        assert appearance.style_for_item_key("card:1689", res) == "2021"
+        clear_asset_index(res)
+    print("appearance card resolver OK")
+
+
 def test_waist_effect_swap() -> None:
     """冰晶莲华的模型自带特效 + card649 动作特效要随腰饰换装。"""
     xml = (
@@ -1160,6 +1473,14 @@ def test_waist_effect_swap() -> None:
         '\t\t<SubEffect Type="0" Self="true" Point="cloth_Q22" '
         'Model="light_move_1395" Loop="true" BeginTime="0.0" '
         'LifeTime="-1" FollowAngle="true"/>\n'
+        "\t</EffectItem>\n"
+        '\t<EffectItem Name="CS_em_jdmz01" ActionEndDelete="false">\n'
+        '\t\t<SubEffect Type="1" Self="true" Model="CS_em_jdmz01_ysf" '
+        'Loop="false"/>\n'
+        "\t</EffectItem>\n"
+        '\t<EffectItem Name="fwz_CS_em_jdmz01" ActionEndDelete="false">\n'
+        '\t\t<SubEffect Type="1" Self="true" Model="light_move_1380a_ys" '
+        'Loop="false"/>\n'
         "\t</EffectItem>\n"
         "</Effect>\n"
     )
@@ -1232,7 +1553,10 @@ def test_waist_effect_swap() -> None:
         assert source.model_effect == "light_move_1395"
         assert source.action_effects == ["light_move_1395"]
         assert source.effect_label == "light_move_1395"
+        assert source.appearance_style == "2005"
+        assert "金顶绵掌" in source.appearance_label
         assert target.effect_label == ""
+        assert target.appearance_style == ""
 
         cat = swapper.Catalog(res_dir=res, items=items, data_dir=res)
         plan = swapper.plan_swap(cat, target, source)
@@ -1283,6 +1607,39 @@ def test_waist_effect_swap() -> None:
             cat, [(target, source), (second, source)],
             effect_mode=swapper.EFFECT_MODE_PERSISTENT)
         assert not persistent_batch.conflicts
+
+        # 整套外观武技：替换默认技能特效，不复制 card<ID>；记录原始块供专用回滚。
+        style_plan = swapper.plan_swap(
+            cat, target, source, effect_mode=swapper.EFFECT_MODE_STYLE)
+        assert style_plan.style_id == "2005"
+        assert effect_key in style_plan.payloads
+        style_text = style_plan.payloads[effect_key].decode("utf-8")
+        style_blocks = effectplan.effect_blocks(style_text)
+        assert 'Name="CS_em_jdmz01"' in style_blocks["CS_em_jdmz01"]
+        assert "light_move_1380a_ys" in style_blocks["CS_em_jdmz01"]
+        assert "light_move_1395" in style_blocks["card649"]
+        assert style_plan.effect_patches
+        assert style_plan.effect_patches[0]["style"] == "2005"
+        assert "CS_em_jdmz01" in style_plan.effect_patches[0]["originals"]
+        assert any(src == "style:2005" for _dst, src in style_plan.replacements)
+
+        # 允许“同一物品 → 同一物品”，只应用整套外观、不写模型条目。
+        same_item = swapper.plan_swap(
+            cat, source, source, effect_mode=swapper.EFFECT_MODE_STYLE)
+        assert same_item.style_id == "2005"
+        assert effect_key in same_item.payloads
+        assert not any("part_waist" in dst for dst, _src in same_item.replacements)
+
+        # 同一风格批量应用不冲突；没有外观映射的项会被明确记录。
+        style_batch = swapper.plan_batch(
+            cat, [(target, source), (second, source)],
+            effect_mode=swapper.EFFECT_MODE_STYLE)
+        assert not style_batch.conflicts
+        assert style_batch.style_ids == ["2005"]
+        no_style = swapper.plan_swap(
+            cat, target, second, effect_mode=swapper.EFFECT_MODE_STYLE)
+        assert no_style.style_id == ""
+        assert any("没有已知外观武技映射" in msg for msg in no_style.unresolved)
 
         # 目标目录没有 composite.ini 时，外观仍可替换，但常驻特效无法附加；
         # 计划里要留下明确原因，界面据此提示用户。
@@ -1509,6 +1866,8 @@ def main() -> None:
     test_shared_dir_parts()
     test_xmod_additions_and_restore()
     test_restore_in_res()
+    test_style_effect_restore()
+    test_style_conflict_scope()
     test_batch_conflict()
     test_backup()
     test_restore_groups_and_safety()
@@ -1516,6 +1875,7 @@ def main() -> None:
     test_history()
     test_history_pending_and_drop()
     test_restore_record()
+    test_restore_package_scope()
     test_restore_blocks_stale()
     test_swap_filters()
     test_card_icon()
@@ -1524,6 +1884,11 @@ def main() -> None:
     test_weapon_effect_alias()
     test_accessories()
     test_card_effect_xml()
+    test_style_effect_xml()
+    test_style_sword_2021()
+    test_merge_style_patches()
+    test_dynamic_style_discovery()
+    test_appearance_card_resolver()
     test_waist_effect_swap()
     test_identity_whitelist()
     test_identity_grouping()

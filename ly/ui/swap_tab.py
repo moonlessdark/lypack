@@ -13,6 +13,7 @@ from collections import OrderedDict
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+from ..core import appearance
 from ..core import backup as backup_util
 from ..core import backupmeta, gameproc, recover, swapper
 from ..core.catalog import (
@@ -68,9 +69,9 @@ def _part_label(kind: str) -> str:
 _EFFECT_MODE_LABELS = {
     swapper.EFFECT_MODE_CARD: "跟随卡牌动作",
     swapper.EFFECT_MODE_PERSISTENT: "常驻饰品",
+    swapper.EFFECT_MODE_STYLE: "整套外观武技",
 }
-_EFFECT_MODE_VALUES = tuple(_EFFECT_MODE_LABELS.values())
-_EFFECT_MODE_BY_LABEL = {label: mode for mode, label in _EFFECT_MODE_LABELS.items()}
+
 
 
 # 抽屉遮罩：Toplevel + -alpha，只在 Windows 上启用；不要时直接改 False。
@@ -157,10 +158,13 @@ class EquipPicker(tk.Frame):
 
         self.detail = {}
         self._detail_full: dict[str, str] = {}
-        for label in ("名称", "图标", "模型", "美术编号", "特效", "类型", "状态"):
+        for label in ("名称", "图标", "模型", "美术编号", "特效", "外观武技", "类型", "状态"):
             row = tk.Frame(right, bg=theme.colors["surface"])
             row.pack(fill="x", pady=px(1))
-            tk.Label(row, text=label, width=5, anchor="e", bg=theme.colors["surface"],
+            # width 按字符宽度计（约等于数字宽度），中文一个字约占 1.7 个宽度单位；
+            # 这里最长的标签“美术编号”“外观武技”有 4 个字，width=5 会把首字裁掉，
+            # 所以留到 7。右对齐保证各行的值仍从同一列开始。
+            tk.Label(row, text=label, width=7, anchor="e", bg=theme.colors["surface"],
                      fg=theme.colors["muted"], font=theme.font_small).pack(side="left")
             val = tk.Label(row, text="-", anchor="w", bg=theme.colors["surface"],
                            fg=theme.colors["ink_soft"], font=theme.font_small)
@@ -183,7 +187,7 @@ class EquipPicker(tk.Frame):
             self.current = None
             self.thumb.delete("all")
             self._photo = None
-            for key in ("名称", "图标", "模型", "美术编号", "特效", "类型", "状态"):
+            for key in ("名称", "图标", "模型", "美术编号", "特效", "外观武技", "类型", "状态"):
                 self._set_detail_value(key, "-")
 
     def set_gender(self, gender: str | None) -> None:
@@ -203,7 +207,7 @@ class EquipPicker(tk.Frame):
         self._thumb_key = None
         self._refresh_list()
         self._detail_full.clear()
-        for key in ("名称", "图标", "模型", "美术编号", "特效", "类型", "状态"):
+        for key in ("名称", "图标", "模型", "美术编号", "特效", "外观武技", "类型", "状态"):
             self._detail_full[key] = "-"
             self.detail[key].configure(text="-")
         self.thumb.delete("all")
@@ -272,6 +276,9 @@ class EquipPicker(tk.Frame):
             return ("装备 / 卡牌的美术编号（ArtPack / ConfigID），不是 .dds 贴图路径。\n"
                     "坐骑和风物志服装的模型字段直接指向目录，贴图在模型目录内按 "
                     "_d / _n / _s 角色匹配，因此这里可能为空。")
+        if key == "外观武技":
+            return ("该资源关联的外观武技书风格；只在“整套外观武技”特效模式下生效。\n"
+                    "替换范围是整套技能特效，仅本机客户端可见。")
         return self._detail_full.get(key, "")
 
     def _set_detail(self, it: ArtItem) -> None:
@@ -286,6 +293,7 @@ class EquipPicker(tk.Frame):
         self._set_detail_value("模型", model_text)
         self._set_detail_value("美术编号", it.art_pack)
         self._set_detail_value("特效", it.effect_label)
+        self._set_detail_value("外观武技", it.appearance_label)
         self._set_detail_value("类型", it.type_label)
         record = self.badges.get(it.key)
         if record:
@@ -453,10 +461,6 @@ class SwapTab(tk.Frame):
         self.class_var = tk.StringVar(value="全部")
         self.sub_var = tk.StringVar(value="全部")
         self.part_var = tk.StringVar(value="整套")
-        effect_mode = config.get("swap_effect_mode", swapper.EFFECT_MODE_CARD)
-        self.effect_var = tk.StringVar(
-            value=_EFFECT_MODE_LABELS.get(effect_mode,
-                                          _EFFECT_MODE_LABELS[swapper.EFFECT_MODE_CARD]))
         self.pending: list[tuple[ArtItem, ArtItem]] = []
         self._pending_expanded = False
         self._history_expanded = False
@@ -540,20 +544,172 @@ class SwapTab(tk.Frame):
             return "body"
         return "all"
 
-    def _effect_mode(self) -> str:
-        return _EFFECT_MODE_BY_LABEL.get(
-            self.effect_var.get(), swapper.EFFECT_MODE_CARD)
+    def _effect_options(self, src: ArtItem, dst: ArtItem) -> dict[str, str]:
+        """按当前资源返回可用的特效处理方式（显示文案 -> 模式）。"""
+        options = {
+            swapper.EFFECT_MODE_CARD:
+                _EFFECT_MODE_LABELS[swapper.EFFECT_MODE_CARD],
+        }
+        # 只有模型目录里确实带 EffectModel 的资源才值得提供“常驻饰品”。
+        if src.model_effect or dst.model_effect:
+            options[swapper.EFFECT_MODE_PERSISTENT] = \
+                _EFFECT_MODE_LABELS[swapper.EFFECT_MODE_PERSISTENT]
+        res = self.catalog.res_dir if self.catalog else None
+        style_id = (appearance.style_for_item_key(src.key, res)
+                    or appearance.style_for_item_key(dst.key, res))
+        style = appearance.get_style(style_id, res) if style_id else None
+        if style is not None and style.effects:
+            label = (f"整套外观武技：{style.label}"
+                     f"（{style.matched}/{style.total} 技能，"
+                     f"{style.effect_count} 个特效块）")
+            if style.matched < style.total:
+                label += "（部分匹配）"
+            if not style.verified:
+                label += "（待验证）"
+            options[swapper.EFFECT_MODE_STYLE] = label
+        return options
 
-    def _on_effect_mode_change(self, _event=None) -> None:
-        """切换特效移植方式；只影响后续应用，不重写已经写入的记录。"""
-        mode = self._effect_mode()
-        self.config.set("swap_effect_mode", mode)
-        if mode == swapper.EFFECT_MODE_PERSISTENT:
-            self.action_info.configure(
-                text="特效模式：常驻饰品（不依赖武技书，仅本机可见）")
-        else:
-            self.action_info.configure(
-                text="特效模式：跟随卡牌动作（需游戏内启用外观武技）")
+    def _default_effect_mode(self, src: ArtItem, dst: ArtItem,
+                             options: dict[str, str],
+                             preferred: str = "") -> str:
+        if preferred and preferred in options:
+            return preferred
+        if src.key == dst.key and swapper.EFFECT_MODE_STYLE in options:
+            return swapper.EFFECT_MODE_STYLE
+        return swapper.EFFECT_MODE_CARD
+
+    def _choose_effect_modes(self, pairs, preferred=None) -> list[str] | None:
+        """应用前按资源实际能力弹出特效选择；没有可选特效时直接返回默认。"""
+        options_list = [self._effect_options(src, dst) for src, dst in pairs]
+        defaults = []
+        for index, (src, dst) in enumerate(pairs):
+            preferred_mode = (preferred[index]
+                              if preferred and index < len(preferred) else "")
+            defaults.append(self._default_effect_mode(
+                src, dst, options_list[index], preferred_mode))
+
+        if not any(len(options) > 1 for options in options_list):
+            return defaults
+
+        c = self.theme.colors
+        px = self.theme.px
+        win = tk.Toplevel(self)
+        win.title("选择特效处理方式")
+        win.transient(self.winfo_toplevel())
+        win.configure(bg=c["bg"])
+        win.resizable(True, True)
+
+        tk.Label(
+            win, text="只有带额外特效的资源才会出现在下面；未列出的资源仅替换外观。",
+            bg=c["bg"], fg=c["muted"], font=self.theme.font_small,
+            anchor="w", justify="left").pack(
+                fill="x", padx=px(16), pady=(px(12), px(6)))
+
+        holder = tk.Frame(win, bg=c["bg"])
+        holder.pack(fill="both", expand=True, padx=px(16), pady=(0, px(8)))
+        canvas = tk.Canvas(holder, bg=c["bg"], highlightthickness=0)
+        scroll = ttk.Scrollbar(holder, orient="vertical", command=canvas.yview)
+        body = tk.Frame(canvas, bg=c["bg"])
+        body.bind(
+            "<Configure>",
+            lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        window_id = canvas.create_window((0, 0), window=body, anchor="nw")
+        canvas.bind(
+            "<Configure>",
+            lambda e: canvas.itemconfigure(window_id, width=e.width))
+        canvas.configure(yscrollcommand=scroll.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+
+        choices: list[tuple[tk.StringVar, dict[str, str]]] = []
+        rows = 0
+        for index, (src, dst) in enumerate(pairs):
+            options = options_list[index]
+            if len(options) <= 1:
+                continue
+            rows += 1
+            row = tk.Frame(body, bg=c["surface"], highlightthickness=1,
+                           highlightbackground=c["border"])
+            row.pack(fill="x", pady=(0, px(6)))
+            tk.Label(
+                row, text=f"{src.label} → {dst.label}", bg=c["surface"],
+                fg=c["ink"], font=self.theme.font_bold, anchor="w",
+                justify="left", wraplength=px(300)).pack(
+                    side="left", padx=px(10), pady=px(8))
+            display_to_mode = {display: mode for mode, display in options.items()}
+            default_mode = defaults[index]
+            var = tk.StringVar(
+                value=next((display for display, mode in display_to_mode.items()
+                            if mode == default_mode),
+                           next(iter(display_to_mode))))
+            box = ttk.Combobox(
+                row, textvariable=var, values=list(display_to_mode),
+                state="readonly", font=self.theme.font_small, width=48)
+            box.pack(side="right", padx=px(10), pady=px(8))
+            choices.append((var, display_to_mode))
+
+        if not rows:
+            win.destroy()
+            return defaults
+
+        result: list[list[str] | None] = [None]
+
+        def close(value: list[str] | None) -> None:
+            result[0] = value
+            win.grab_release()
+            win.destroy()
+
+        buttons = tk.Frame(win, bg=c["bg"])
+        buttons.pack(fill="x", padx=px(16), pady=(0, px(12)))
+        RoundButton(buttons, self.theme, "取消", variant="soft",
+                    command=lambda: close(None)).pack(side="right")
+        RoundButton(buttons, self.theme, "确定", variant="primary",
+                    command=lambda: close(selected_modes())).pack(
+                        side="right", padx=(0, px(8)))
+
+        def selected_modes() -> list[str]:
+            modes = list(defaults)
+            choice_index = 0
+            for index, options in enumerate(options_list):
+                if len(options) <= 1:
+                    continue
+                var, display_to_mode = choices[choice_index]
+                choice_index += 1
+                modes[index] = display_to_mode.get(var.get(), defaults[index])
+            return modes
+
+        win.protocol("WM_DELETE_WINDOW", lambda: close(None))
+        win.grab_set()
+        win.update_idletasks()
+        width = min(px(820), max(px(560), self.winfo_width() - px(80)))
+        height = min(px(620), max(px(220), px(120) + px(56) * rows))
+        x = self.winfo_rootx() + max(0, (self.winfo_width() - width) // 2)
+        y = self.winfo_rooty() + max(0, (self.winfo_height() - height) // 2)
+        win.geometry(f"{width}x{height}+{x}+{y}")
+        win.wait_window()
+        return result[0]
+
+    def _merge_existing_style_patches(self, catalog, batch) -> None:
+        """把同一物品旧记录里的外观原始块并入新计划。
+
+        外观风格是全局的：第一次应用可能只覆盖了当时认识的技能块，后续补了
+        新映射后再次应用时，新计划只会看到“还没替换过”的几个块。如果不合并
+        旧记录，新记录就只能回滚这几个块，旧块会一直留在客户端里。
+        """
+        if not batch.style_ids:
+            return
+        records = self.history.mapping(catalog.res_dir)
+        for plan in batch.plans:
+            if not plan.style_id or plan.original is None:
+                continue
+            # 本次没有新的 actioneffect 改动时不需要合并，否则记录里会出现
+            # 没有对应 replacements 的幽灵回滚数据。
+            if not plan.effect_patches:
+                continue
+            record = records.get(plan.original.key)
+            if record is None or not record.effect_patches:
+                continue
+            swapper.merge_style_patches(plan, record.effect_patches)
 
     def _update_gender_visibility(self) -> None:
         """性别是服装专属条件：其他类型直接隐藏，避免误以为武器/坐骑也分性别。"""
@@ -773,24 +929,6 @@ class SwapTab(tk.Frame):
                     command=self.restore).pack(side="left")
         RoundButton(self.actions, self.theme, "＋ 加入待修改", variant="soft",
                     command=self.add_pending).pack(side="left", padx=(px(8), 0))
-
-        self.effect_frame = tk.Frame(self.actions, bg=c["bg"])
-        self.effect_frame.pack(side="left", padx=(px(8), 0))
-        tk.Label(self.effect_frame, text="特效", bg=c["bg"], fg=c["muted"],
-                 font=self.theme.font_small).pack(side="left", padx=(0, px(4)))
-        self.effect_box = ttk.Combobox(
-            self.effect_frame, textvariable=self.effect_var,
-            values=_EFFECT_MODE_VALUES, width=16, state="readonly",
-            font=self.theme.font_small)
-        self.effect_box.pack(side="left")
-        self.effect_box.bind("<<ComboboxSelected>>", self._on_effect_mode_change)
-        ToolTip(self.effect_box,
-                "跟随卡牌动作：把 card<ID> 动作特效一起写进 actioneffect.xml；\n"
-                "需要游戏内启用对应“外观武技书”才会播放。\n\n"
-                "常驻饰品：只写模型自带的 EffectModel（effectmodel.ini），\n"
-                "不依赖武技书，穿上饰品就会显示；但特效常驻在骨骼上，\n"
-                "不跟战斗动作走，且只有本机客户端可见。\n\n"
-                "目标饰品不是 composite 结构时，常驻模式只能换外观、无法附加特效。")
 
         self.apply_button = RoundButton(self.actions, self.theme, "确认修改",
                                         variant="primary", command=self.apply)
@@ -1262,8 +1400,12 @@ class SwapTab(tk.Frame):
                                 parent=self)
             return None
         if src is dst:
-            messagebox.showinfo("提示", "当前装备与目标装备相同。", parent=self)
-            return None
+            # 整套外观武技是全局技能特效：允许“同一物品 → 同一物品”，
+            # 这样可以在不换饰品外观的情况下单独应用整套外观。
+            same_item_style = bool(src.appearance_style or dst.appearance_style)
+            if not same_item_style:
+                messagebox.showinfo("提示", "当前装备与目标装备相同。", parent=self)
+                return None
         error = swapper.validate_pair(src, dst, self._gender_key())
         if error:
             messagebox.showwarning("不能替换", error, parent=self)
@@ -1609,9 +1751,16 @@ class SwapTab(tk.Frame):
                 + "\n\n是否只重新应用其余记录？", parent=self):
             return
 
+        preferred = []
+        for src, dst in pairs:
+            record = by_pair.get((src.key, dst.key))
+            preferred.append(record.effect_mode if record is not None else "")
+        modes = self._choose_effect_modes(pairs, preferred)
+        if modes is None:
+            return
         batch = swapper.plan_batch(
             self.catalog, pairs, gender=self._gender_key(),
-            part_scope=self._part_scope(), effect_mode=self._effect_mode())
+            part_scope=self._part_scope(), effect_modes=modes)
         if batch.conflicts:
             messagebox.showerror(
                 "无法重新应用", "\n\n".join(batch.conflicts[:6]), parent=self)
@@ -1659,7 +1808,8 @@ class SwapTab(tk.Frame):
                 if rec is not None:
                     done_records.append(rec)
                 entries.append((plan.original, plan.target, count,
-                                plan.replacements))
+                                plan.replacements, plan.effect_patches,
+                                plan.effect_mode))
                 names = {p.name for p in plan.packages}
                 for pkg, _dst, _src, _data in plan.additions:
                     names.add(Path(pkg).name)
@@ -1783,6 +1933,20 @@ class SwapTab(tk.Frame):
             parent=parent or self)
         return False
 
+    def _close_archive_package(self, package: Path) -> None:
+        """资源包页正打开着同一个包时先关闭，释放 mmap 后再覆盖文件。"""
+        archive = getattr(self.app, "archive", None)
+        pkg = getattr(archive, "pkg", None) if archive is not None else None
+        if pkg is None or not hasattr(archive, "close_package"):
+            return
+        try:
+            same = (os.path.normcase(os.path.abspath(str(pkg.path)))
+                    == os.path.normcase(os.path.abspath(str(package))))
+        except (OSError, AttributeError):
+            same = False
+        if same:
+            archive.close_package()
+
     def _prepare_stale_packages(self, res_dir: Path,
                                 packages: list[Path]) -> bool:
         """写包前检查原始备份是否仍对应当前游戏版本。"""
@@ -1815,12 +1979,91 @@ class SwapTab(tk.Frame):
             f"已以当前包重建 {len(stale)} 个原始基线")
         return True
 
+    def _existing_swap_records(self, catalog, pairs):
+        """找出“当前物品已替换成别的外观”的记录，用于覆盖前提示恢复。"""
+        records = self.history.mapping(catalog.res_dir)
+        result = []
+        for src, dst in pairs:
+            record = records.get(src.key)
+            if record is None:
+                continue
+            # 目标没变时视为重复应用；外观特效的补块由专用合并逻辑处理。
+            if record.target_key == dst.key:
+                continue
+            result.append((record, src, dst))
+        return result
+
+    def _ask_reapply_restore(self, stale) -> bool | None:
+        lines = []
+        for record, _src, dst in stale[:8]:
+            lines.append(
+                f"  · {record.source_label or record.source_key}："
+                f"{record.target_label or record.target_key} → {dst.label}")
+        if len(stale) > 8:
+            lines.append(f"  · …另有 {len(stale) - 8} 项")
+        return messagebox.askyesnocancel(
+            "检测到已有替换",
+            "以下装备已经替换过：\n" + "\n".join(lines) +
+            "\n\n为了确保新替换的数据完整，建议先恢复原外观，"
+            "再替换为新外观。\n\n"
+            "是：先恢复旧记录，再应用新外观（推荐；会多写一次资源包）\n"
+            "否：直接在旧外观上覆盖（可能残留旧外观追加的文件 / 特效）\n"
+            "取消：停止操作",
+            parent=self, icon="warning")
+
+    def _restore_then_apply(self, stale, catalog) -> None:
+        """先按旧记录恢复原外观，再重新进入换装流程。"""
+        current = self.history.current_records(catalog.res_dir)
+        conflict_lines = []
+        for record, _src, _dst in stale:
+            conflicts = recover.find_conflicts(record, current)
+            if conflicts:
+                names = "、".join(conflicts[0][1][:3])
+                conflict_lines.append(
+                    f"  · {record.source_label or record.source_key}：{names}")
+        if conflict_lines:
+            messagebox.showwarning(
+                "无法先恢复旧外观",
+                "以下旧记录涉及的条目还被其他换装记录占用：\n"
+                + "\n".join(conflict_lines[:8]) +
+                "\n\n请先恢复占用这些条目的记录，再重试。",
+                parent=self)
+            return
+
+        for record, _src, _dst in stale:
+            for name in recover.entry_names(record):
+                hit = find_asset_exact(catalog.res_dir, name)
+                if hit is not None:
+                    self._close_archive_package(Path(hit[0]))
+
+        self.status.start_progress(self._cancel)
+
+        def work(progress):
+            return [
+                recover.restore_record_in_res(
+                    catalog.res_dir, record, progress=progress)
+                for record, _src, _dst in stale
+            ]
+
+        def done(results) -> None:
+            self.status.stop_progress(f"已恢复 {len(results)} 项旧外观")
+            for record, _src, _dst in stale:
+                self.history.remove(catalog.res_dir, record.source_key)
+            self._refresh_history()
+            # 旧记录已恢复，重新规划 A→C；此时 base 是原始外观。
+            self.apply()
+
+        self._task = BackgroundTask(
+            self, work, on_done=done, on_error=self._error,
+            on_progress=self.status.update_progress).start()
+
     def apply(self) -> None:
         if not self.catalog:
             messagebox.showinfo("提示", "请先加载数据。", parent=self)
             return
         if not self._require_game_closed():
             return
+        catalog = self.catalog
         pairs = list(self.pending)
         if not pairs:
             pair = self._selected_pair()
@@ -1840,18 +2083,39 @@ class SwapTab(tk.Frame):
                 parent=self)
             return
 
-        catalog = self.catalog
+        stale = self._existing_swap_records(catalog, pairs)
+        if stale:
+            decision = self._ask_reapply_restore(stale)
+            if decision is None:
+                return
+            if decision:
+                self._restore_then_apply(stale, catalog)
+                return
+
         part_scope = self._part_scope()
-        effect_mode = self._effect_mode()
+        modes = self._choose_effect_modes(pairs)
+        if modes is None:
+            return
         batch = swapper.plan_batch(catalog, pairs, gender=self._gender_key(),
                                    part_scope=part_scope,
-                                   effect_mode=effect_mode)
+                                   effect_modes=modes)
+        self._merge_existing_style_patches(catalog, batch)
         if batch.conflicts:
             messagebox.showerror("无法同时修改", "\n\n".join(batch.conflicts),
                                  parent=self)
             return
         if not batch.plans:
             messagebox.showinfo("提示", "没有可执行的修改。", parent=self)
+            return
+        style_plans = [p for p in batch.plans
+                       if p.effect_mode == swapper.EFFECT_MODE_STYLE]
+        if style_plans and not any(p.effect_patches for p in style_plans):
+            messagebox.showerror(
+                "外观特效无法应用",
+                "已选择整套外观武技，但没有在 actioneffect.xml 中匹配到"
+                "可替换的默认技能特效块。\n"
+                "请确认客户端版本或反馈具体技能名。",
+                parent=self)
             return
         if not self._prepare_stale_packages(catalog.res_dir, batch.packages):
             return
@@ -1876,51 +2140,81 @@ class SwapTab(tk.Frame):
             detail += "\n本次只替换风物志头部，衣服/裤子/鞋子保持当前外观。"
         elif has_card_cloth and part_scope == "body":
             detail += "\n本次只替换风物志衣服（衣/裤/鞋），头部保持当前外观。"
-        if any(src.effect_label or dst.effect_label for src, dst in pairs):
-            if effect_mode == swapper.EFFECT_MODE_PERSISTENT:
-                detail += ("\n本次使用“常驻饰品”特效模式：只写模型自带的 "
-                           "EffectModel（effectmodel.ini），不改 actioneffect.xml，"
-                           "因此不依赖外观武技书。\n"
-                           "特效会常驻挂在饰品骨骼上，不跟战斗动作走，且仅本机可见。")
-                no_model_effect = [
-                    dst.label for _src, dst in pairs
-                    if dst.action_effects and not dst.model_effect]
-                if no_model_effect:
-                    detail += ("\n以下目标只有卡牌动作特效、没有模型自带特效，"
-                               "常驻模式无法移植："
-                               + "、".join(no_model_effect[:4]))
-                    if len(no_model_effect) > 4:
-                        detail += " 等"
-                # 常驻模式刻意不碰 actioneffect.xml；当前物品已有的 card<ID>
-                # 动作特效不会被删除，需要提醒用户先清理，避免旧特效继续播放。
-                stale_effects = [src.label for src, _dst in pairs
-                                 if src.action_effects]
-                if stale_effects:
-                    detail += ("\n注意：以下当前物品在 actioneffect.xml 里已有 "
-                               "card<ID> 动作特效；常驻模式不会删除它。"
-                               "若之前用“跟随卡牌动作”应用过，请先“恢复这一项”"
-                               "或改用“跟随卡牌动作”清理：\n  · "
-                               + "\n  · ".join(stale_effects[:4]))
-                    if len(stale_effects) > 4:
-                        detail += "\n  · …"
-                # 部分老饰品直接指向 .xmod，没有 composite.ini；模型可以换，
-                # 但 EffectModel 没有挂载入口，只能提示用户“特效不会生效”。
-                effect_unresolved = list(dict.fromkeys(
-                    msg for plan in batch.plans for msg in plan.unresolved
-                    if "无法附加特效" in msg))
-                if effect_unresolved:
-                    shown = effect_unresolved[:4]
-                    detail += ("\n以下目标模型不是 composite 结构，"
-                               "常驻特效无法附加（外观仍会替换）：\n  · "
-                               + "\n  · ".join(shown))
-                    if len(effect_unresolved) > 4:
-                        detail += "\n  · …"
-            else:
-                detail += ("\n本次会同步处理卡牌动作特效"
-                           "（如冰晶莲华的 card649 莲花特效）。\n"
-                           "若该特效还依赖游戏内的“外观武技书”"
-                           "（例如金顶绵掌莲华武技），请先在游戏内启用武技；"
-                           "本工具只改客户端资源，不能代替角色技能激活。")
+        mode_lines = []
+        for plan in batch.plans:
+            if plan.original is None or plan.target is None:
+                continue
+            label = _EFFECT_MODE_LABELS.get(plan.effect_mode, plan.effect_mode)
+            if plan.effect_mode == swapper.EFFECT_MODE_STYLE and plan.style_label:
+                label += f"：{plan.style_label}"
+            mode_lines.append(
+                f"  · {plan.original.label} → {plan.target.label}：{label}")
+        if mode_lines:
+            detail += "\n本次特效处理：\n" + "\n".join(mode_lines[:12])
+            if len(mode_lines) > 12:
+                detail += f"\n  · …另有 {len(mode_lines) - 12} 项"
+
+        if any(p.effect_mode == swapper.EFFECT_MODE_PERSISTENT
+               for p in batch.plans):
+            detail += ("\n常驻饰品只写模型自带的 EffectModel，不改 "
+                       "actioneffect.xml；不依赖外观武技书，但特效常驻、"
+                       "不跟战斗动作走，且仅本机可见。")
+            no_model_effect = [
+                p.target.label for p in batch.plans
+                if p.effect_mode == swapper.EFFECT_MODE_PERSISTENT
+                and p.target is not None
+                and p.target.action_effects and not p.target.model_effect]
+            if no_model_effect:
+                detail += ("\n以下目标只有卡牌动作特效、没有模型自带特效，"
+                           "常驻模式无法移植：" + "、".join(no_model_effect[:4]))
+                if len(no_model_effect) > 4:
+                    detail += " 等"
+            effect_unresolved = list(dict.fromkeys(
+                msg for p in batch.plans for msg in p.unresolved
+                if "无法附加特效" in msg))
+            if effect_unresolved:
+                detail += ("\n以下目标模型不是 composite 结构，"
+                           "常驻特效无法附加（外观仍会替换）：\n  · "
+                           + "\n  · ".join(effect_unresolved[:4]))
+                if len(effect_unresolved) > 4:
+                    detail += "\n  · …"
+
+        if style_plans:
+            style_labels = "、".join(dict.fromkeys(
+                p.style_label or p.style_id for p in style_plans
+                if p.style_label or p.style_id))
+            applied_effects = max(
+                (len(p.effect_patches[0].get("originals") or {})
+                 for p in style_plans if p.effect_patches), default=0)
+            detail += (f"\n整套外观武技：{style_labels}；本次共匹配 "
+                       f"{applied_effects} 个默认特效块"
+                       "（已经替换过的块会自动跳过）。\n"
+                       "替换只影响本机客户端，其他玩家 / NPC 使用同一招式时"
+                       "也会看到新特效。")
+            missing_style = [
+                p.original.label for p in style_plans
+                if p.original is not None and not p.style_id]
+            if missing_style:
+                detail += ("\n以下项没有外观武技映射，只会替换外观、"
+                           "不会改变技能特效：\n  · "
+                           + "\n  · ".join(missing_style[:4]))
+                if len(missing_style) > 4:
+                    detail += "\n  · …"
+
+        if any(p.effect_mode == swapper.EFFECT_MODE_CARD for p in batch.plans):
+            detail += ("\n跟随卡牌动作会同步处理 card<ID> 动作特效；"
+                       "若依赖外观武技书，请先在游戏内启用对应武技。")
+
+        stale_effects = [
+            p.original.label for p in batch.plans
+            if p.original is not None and p.original.action_effects
+            and p.effect_mode != swapper.EFFECT_MODE_CARD]
+        if stale_effects:
+            detail += ("\n注意：以下当前物品已有 card<ID> 动作特效，"
+                       "非卡牌模式不会删除它：\n  · "
+                       + "\n  · ".join(stale_effects[:4]))
+            if len(stale_effects) > 4:
+                detail += "\n  · …"
         notes = self._part_notes(pairs, self._gender_key(), part_scope)
         if notes:
             detail += "\n\n部件差异：\n" + "\n".join(f"  · {n}" for n in notes[:4])
@@ -1947,7 +2241,8 @@ class SwapTab(tk.Frame):
             self.status.stop_progress(
                 f"替换完成（{len(applied)} 项 / {total} 个资源）")
             if applied:
-                entries = [(plan.original, plan.target, n, plan.replacements)
+                entries = [(plan.original, plan.target, n, plan.replacements,
+                            plan.effect_patches, plan.effect_mode)
                            for plan, n in applied
                            if plan.original is not None and plan.target is not None]
                 entry_packages = []
@@ -2006,36 +2301,19 @@ class SwapTab(tk.Frame):
     def _norm_dst(name: str) -> str:
         return (name or "").replace("/", "\\").lower()
 
-    def _records_for_packages(self, res_dir: Path,
-                              packages: list[Path]) -> list[SwapRecord]:
-        """返回当前有效记录中，目标条目位于这些包的记录。"""
-        wanted = {str(package).lower() for package in packages}
-        result: list[SwapRecord] = []
-        for rec in self.history.current_records(res_dir):
-            touched = False
-            for dst, _src in rec.replacements:
-                hit = find_asset_exact(res_dir, dst)
-                if hit is not None and str(Path(hit[0])).lower() in wanted:
-                    touched = True
-                    break
-            if not touched and rec.packages:
-                names = {name.lower() for name in rec.packages}
-                if names & {package.name.lower() for package in packages}:
-                    touched = True
-            if touched:
-                result.append(rec)
-        return result
+    def _affected_source_keys(self, res_dir: Path,
+                              packages: list[Path]) -> set[str]:
+        return recover.affected_source_keys(
+            res_dir, self.history.records(res_dir), packages)
+
+    def _outside_record(self, res_dir: Path, rec: SwapRecord,
+                        packages: list[Path]) -> SwapRecord | None:
+        return recover.outside_record(res_dir, rec, packages)
 
     def _dst_names_for_packages(self, res_dir: Path,
                                 packages: list[Path]) -> set[str]:
-        wanted = {str(package).lower() for package in packages}
-        names: set[str] = set()
-        for rec in self.history.current_records(res_dir):
-            for dst, _src in rec.replacements:
-                hit = find_asset_exact(res_dir, dst)
-                if hit is not None and str(Path(hit[0])).lower() in wanted:
-                    names.add(self._norm_dst(dst))
-        return names
+        return recover.dst_names_for_packages(
+            res_dir, self.history.records(res_dir), packages)
 
     def _open_restore_window(self, groups: list[backup_util.RestoreGroup]) -> None:
         c = self.theme.colors
@@ -2096,8 +2374,10 @@ class SwapTab(tk.Frame):
             previous = set(tree.selection())
             tree.delete(*tree.get_children())
             ids.clear()
+            current = self.history.current_records(res_dir)
             for group in groups:
-                recs = self._records_for_packages(res_dir, group.packages)
+                keys = self._affected_source_keys(res_dir, group.packages)
+                recs = [rec for rec in current if rec.source_key in keys]
                 iid = tree.insert("", "end", values=(
                     group.label,
                     "、".join(package.name for package in group.packages),
@@ -2190,8 +2470,39 @@ class SwapTab(tk.Frame):
             if not self._require_game_closed(parent=win):
                 return
             packages = [package for group in selected for package in group.packages]
-            records = self._records_for_packages(res_dir, packages)
+            affected_keys = self._affected_source_keys(res_dir, packages)
+            current_records = self.history.current_records(res_dir)
+            records = [rec for rec in current_records
+                       if rec.source_key in affected_keys]
             dst_names = self._dst_names_for_packages(res_dir, packages)
+            # 恢复某个包后，同一装备可能还有 ini.package 里的关联特效；
+            # 这些条目不在本次恢复范围内，需要单独按记录回滚，否则记录
+            # 删除后仍会留下无法追踪的修改。
+            revert_records: list[SwapRecord] = []
+            for rec in records:
+                outside = self._outside_record(res_dir, rec, packages)
+                if outside is None:
+                    continue
+                conflicts = recover.find_conflicts(outside, current_records)
+                if conflicts:
+                    lines = []
+                    for other, names in conflicts[:6]:
+                        shown = "、".join(names[:3])
+                        if len(names) > 3:
+                            shown += " 等"
+                        lines.append(
+                            f"  · {other.source_label or other.source_key}：{shown}")
+                    if len(conflicts) > 6:
+                        lines.append("  · …")
+                    messagebox.showwarning(
+                        "关联修改存在冲突",
+                        "恢复这些类别时还需要回滚装备在其他包里的关联修改，"
+                        "但以下记录的条目被其他换装占用：\n"
+                        + "\n".join(lines) +
+                        "\n\n继续恢复会破坏这些装备的外观，已停止操作。\n"
+                        "请先恢复对应记录，再重试。", parent=win)
+                    return
+                revert_records.append(outside)
             affected = "\n".join(
                 f"  · {rec.source_label or rec.source_key} → "
                 f"{rec.target_label or rec.target_key}"
@@ -2216,10 +2527,21 @@ class SwapTab(tk.Frame):
                     + f"\n\n会撤销以下已替换外观：\n{affected}\n"
                     + warning
                     + "\n恢复前会把当前文件覆盖保存为 <包名>.restore_bak。\n"
-                    "这些换装记录会同步删除，其他类别不受影响。\n\n"
+                    "这些装备的换装记录会同步删除；如果它还修改了其他包"
+                    "（例如外观特效），会一并回滚。\n"
+                    "其他类别不受影响。\n\n"
                     "是否继续？", parent=win, icon="warning"):
                 return
-            for package in packages:
+            close_packages = list(packages)
+            for rec in revert_records:
+                for name in recover.entry_names(rec):
+                    hit = find_asset_exact(res_dir, name)
+                    if hit is None:
+                        continue
+                    package = Path(hit[0])
+                    if package not in close_packages:
+                        close_packages.append(package)
+            for package in close_packages:
                 self._close_archive_package(package)
             self.status.start_progress(self._cancel)
 
@@ -2232,25 +2554,54 @@ class SwapTab(tk.Frame):
                         safeties.append(safety)
                     backup_util.restore_original(package)
                     progress(index, len(packages), package.name)
-                return safeties
+                clear_asset_index(res_dir)
+                failed: list[str] = []
+                errors: list[str] = []
+                for index, rec in enumerate(revert_records, 1):
+                    label = rec.source_label or rec.source_key
+                    progress.stage(f"正在回滚关联修改：{label}")
+                    try:
+                        recover.restore_record_in_res(
+                            res_dir, rec, progress=progress)
+                    except (recover.RecoverError, OSError) as exc:
+                        failed.append(rec.source_key)
+                        errors.append(f"{label}：{exc}")
+                    progress(index, len(revert_records), label)
+                return safeties, failed, errors
 
             def done(result) -> None:
+                safeties, failed, errors = result
                 self.status.stop_progress(
                     f"已恢复 {len(packages)} 个资源包")
                 clear_asset_index(res_dir)
-                dropped = self.history.drop_replacements(
-                    res_dir,
-                    lambda dst: self._norm_dst(dst) in dst_names,
-                    status="active")
+                failed_keys = set(failed)
+                success_keys = affected_keys - failed_keys
+                for key in success_keys:
+                    self.history.remove(res_dir, key)
+                # 关联修改回滚失败的记录不能整条删除，只按包裁剪，
+                # 保证记录仍能反映其余仍然生效的修改。
+                dropped = 0
+                if failed_keys:
+                    dropped = self.history.drop_replacements(
+                        res_dir,
+                        lambda dst: self._norm_dst(dst) in dst_names,
+                        status="active")
                 self._refresh_history()
                 refresh()
                 extra = (f"\n已保存还原前安全快照："
-                         + "、".join(path.name for path in result)
-                         if result else "")
+                         + "、".join(path.name for path in safeties)
+                         if safeties else "")
+                failed_note = ""
+                if errors:
+                    failed_note = ("\n以下记录的关联修改未能回滚，已保留记录：\n"
+                                   + "\n".join(f"  · {line}"
+                                               for line in errors[:6]))
                 messagebox.showinfo(
                     "恢复完成",
                     f"已恢复 {len(packages)} 个资源包到最初状态。\n"
-                    f"同步删除/裁剪 {dropped} 个换装条目。{extra}",
+                    f"同步取消 {len(success_keys)} 件装备的换装记录"
+                    + (f"，裁剪 {dropped} 个残留条目" if dropped else "")
+                    + f"。{extra}{failed_note}",
                     parent=win)
 
             self._task = BackgroundTask(

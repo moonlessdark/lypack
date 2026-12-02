@@ -43,9 +43,13 @@ from .catalog import (
     parse_key_values,
     read_asset_bytes,
 )
-from . import backupmeta
+from . import appearance, backupmeta
 from .backup import ensure_original, original_path
-from .effectplan import ACTION_EFFECT_PATH, swap_card_effect
+from .effectplan import (
+    ACTION_EFFECT_PATH,
+    apply_style_effects,
+    swap_card_effect,
+)
 from .modelplan import plan_model_pair
 from .pck import PckPackage, WriteEntry, rewrite_package
 from .respaths import (
@@ -56,11 +60,13 @@ from .respaths import (
     read_asset,
 )
 
-# 卡牌特效移植方式：
+# 特效移植方式：
 # - card：连 actioneffect.xml 的 card<ID> 一起改写，需要游戏内启用对应外观武技；
-# - persistent：只写模型自带的 EffectModel，不依赖武技书，但特效常驻、仅本机可见。
+# - persistent：只写模型自带的 EffectModel，不依赖武技书，但特效常驻、仅本机可见；
+# - style：把整套外观武技的默认技能特效替换成外观特效，仅本机可见。
 EFFECT_MODE_CARD = "card"
 EFFECT_MODE_PERSISTENT = "persistent"
+EFFECT_MODE_STYLE = "style"
 
 
 # --------------------------------------------------------------------------- #
@@ -78,6 +84,12 @@ class SwapPlan:
     target: ArtItem | None = None
     # 本次计划实际会写入的资源包（模型包、图标包、ini 特效包等）。
     packages: list[Path] = field(default_factory=list)
+    # “整套外观武技”模式：风格 ID / 显示名与可回滚的原始默认特效块。
+    style_id: str = ""
+    style_label: str = ""
+    effect_patches: list[dict] = field(default_factory=list)
+    # 本计划实际使用的特效模式（card / persistent / style），供记录与重新应用。
+    effect_mode: str = EFFECT_MODE_CARD
 
 
 @dataclass
@@ -101,6 +113,32 @@ class BatchPlan:
                 if package not in seen:
                     seen.append(package)
         return seen
+
+    @property
+    def style_ids(self) -> list[str]:
+        """本批实际应用的外观风格 ID（去重，保持顺序）。"""
+        return list(dict.fromkeys(
+            plan.style_id for plan in self.plans if plan.style_id))
+
+
+def merge_style_patches(plan: SwapPlan, old_patches: list[dict]) -> None:
+    """把同一风格旧记录里的原始块并入新计划。
+
+    风格第一次应用时可能只认识部分技能块；后续补充映射后再次应用，新计划
+    只会看到“还没替换过”的块。合并旧记录后，新记录才能完整回滚整套风格。
+    """
+    if not plan.style_id or not plan.effect_patches or not old_patches:
+        return
+    current = plan.effect_patches[0]
+    originals = dict(current.get("originals") or {})
+    for patch in old_patches:
+        if not isinstance(patch, dict):
+            continue
+        if str(patch.get("style", "")) != plan.style_id:
+            continue
+        for name, block in (patch.get("originals") or {}).items():
+            originals.setdefault(str(name), str(block))
+    current["originals"] = originals
 
 
 def _pick_gender(original: ArtItem, target: ArtItem,
@@ -268,11 +306,13 @@ def plan_swap(catalog: Catalog, original: ArtItem, target: ArtItem,
               effect_mode: str = EFFECT_MODE_CARD) -> SwapPlan:
     """计算把 original 的外观替换为 target 所需的条目映射。
 
-    ``effect_mode`` 只影响卡牌动作特效（``actioneffect.xml``）：
+    ``effect_mode`` 只影响动作特效（``actioneffect.xml``）：
     - ``card``：保持旧行为，把 ``card<来源ID>`` 复制成 ``card<目标ID>``；
       需要游戏内启用对应外观武技才会播放。
     - ``persistent``：不改动作特效，只保留模型自带的 ``EffectModel``；
       穿上饰品就会显示，不依赖武技书，但特效常驻、不跟战斗动作走。
+    - ``style``：把整套外观武技的默认技能特效替换成外观特效；
+      不复制 ``card<ID>``，仅本机客户端可见。
     """
     res = catalog.res_dir
     chosen = _pick_gender(original, target, gender)
@@ -285,9 +325,26 @@ def plan_swap(catalog: Catalog, original: ArtItem, target: ArtItem,
     unresolved: list[str] = []
     package: Path | None = None
     packages: list[Path] = []
+    style_id = ""
+    style_label = ""
+    style: appearance.AppearanceStyle | None = None
+    effect_patches: list[dict] = []
+    same_item = original.key == target.key
+    if effect_mode == EFFECT_MODE_STYLE:
+        style_id = (appearance.style_for_item_key(original.key, res)
+                    or appearance.style_for_item_key(target.key, res))
+        if style_id:
+            style = appearance.get_style(style_id, res)
+            style_label = appearance.style_label(style_id, res)
+        if not style_id or style is None or not style.effects:
+            unresolved.append(
+                f"「{original.label} → {target.label}」没有已知外观武技映射，"
+                "无法应用“整套外观武技”。")
 
-    for kind, dst_model, src_model in _paired_models(original, target, chosen,
-                                                     scope):
+    # 整套外观模式允许“当前物品 → 同一物品”，只应用技能特效、不改模型。
+    model_pairs = [] if same_item else _paired_models(original, target, chosen,
+                                                      scope)
+    for kind, dst_model, src_model in model_pairs:
         file_plan = plan_model_pair(res, dst_model, src_model, kind=kind)
         if file_plan is None:
             # 资源包索引里找不到时保留一条直接映射，让界面能提示“跳过”，
@@ -318,10 +375,40 @@ def plan_swap(catalog: Catalog, original: ArtItem, target: ArtItem,
                 if dest_pkg not in packages:
                     packages.append(dest_pkg)
 
-    # 卡牌附带的动作特效（如冰晶莲华的 card649）跟外观一起换走。
-    # “常驻饰品”模式刻意跳过这一步：actioneffect.xml 的 card<ID> 依赖
-    # 游戏内启用外观武技，跳过它才能不依赖武技书，只保留模型自带 EffectModel。
-    if effect_mode != EFFECT_MODE_PERSISTENT:
+    # 动作特效：
+    # - “常驻饰品”刻意跳过，只保留模型自带 EffectModel；
+    # - “整套外观武技”替换默认技能特效，不复制 card<ID>；
+    # - 其它模式沿用卡牌动作特效的复制/清理。
+    if effect_mode == EFFECT_MODE_STYLE and style is not None:
+        hit = find_asset_exact(res, ACTION_EFFECT_PATH)
+        if hit is None:
+            unresolved.append(
+                f"资源包中找不到 {ACTION_EFFECT_PATH}，无法应用整套外观武技。")
+        else:
+            data = read_asset(res, ACTION_EFFECT_PATH)
+            if data is None:
+                unresolved.append(
+                    f"无法读取 {ACTION_EFFECT_PATH}，无法应用整套外观武技。")
+            else:
+                text, changed, originals = apply_style_effects(
+                    decode_text(data), style_id, style=style)
+                if changed:
+                    effect_pkg = Path(hit[0])
+                    replacements.append(
+                        (ACTION_EFFECT_PATH, f"style:{style_id}"))
+                    payloads[norm_rel(ACTION_EFFECT_PATH)] = text.encode("utf-8")
+                    if effect_pkg not in packages:
+                        packages.append(effect_pkg)
+                    effect_patches.append({
+                        "path": ACTION_EFFECT_PATH,
+                        "style": style_id,
+                        "originals": originals,
+                    })
+                else:
+                    unresolved.append(
+                        f"外观武技「{style_label or style_id}」"
+                        "没有可替换的默认特效块。")
+    elif effect_mode != EFFECT_MODE_PERSISTENT:
         effect = _plan_action_effect(res, original, target)
         if effect is not None:
             effect_path, effect_data, effect_pkg = effect
@@ -352,7 +439,9 @@ def plan_swap(catalog: Catalog, original: ArtItem, target: ArtItem,
                     replacements=deduped, payloads=payloads,
                     additions=deduped_add, unresolved=unresolved,
                     original=original, target=target,
-                    packages=packages or [package or (res / OBJ_PACKAGE)])
+                    packages=packages or [package or (res / OBJ_PACKAGE)],
+                    style_id=style_id, style_label=style_label,
+                    effect_patches=effect_patches, effect_mode=effect_mode)
 
 
 def plan_batch(
@@ -362,19 +451,27 @@ def plan_batch(
     gender: str | None = None,
     part_scope: str = "all",
     effect_mode: str = EFFECT_MODE_CARD,
+    effect_modes: list[str] | None = None,
 ) -> BatchPlan:
-    """合并多组替换，并检查目标条目冲突。"""
+    """合并多组替换，并检查目标条目冲突。
+
+    ``effect_modes`` 按 ``pairs`` 顺序给出每件装备的特效模式；缺省时统一使用
+    ``effect_mode``，保持旧调用兼容。
+    """
     accepted: list[SwapPlan] = []
     conflicts: list[str] = []
     owners: dict[str, tuple[int, str]] = {}
 
-    for original, target in pairs:
+    for index, (original, target) in enumerate(pairs):
         error = validate_pair(original, target, gender)
         if error:
             conflicts.append(f"「{original.label} → {target.label}」{error}")
             continue
+        mode = (effect_modes[index]
+                if effect_modes and index < len(effect_modes) and effect_modes[index]
+                else effect_mode)
         plan = plan_swap(catalog, original, target, gender=gender,
-                         part_scope=part_scope, effect_mode=effect_mode)
+                         part_scope=part_scope, effect_mode=mode)
         claims: dict[str, str] = {}
         conflict = ""
         for dst, src in plan.replacements:
@@ -386,13 +483,17 @@ def plan_batch(
             owner = owners.get(dst_key)
             # 动作特效是整张 actioneffect.xml：同一批多项都基于同一份原文件
             # 生成新内容，最后只会保留一份。强制分次应用，避免静默丢特效。
+            # 例外：同一套外观武技的多次应用生成的是同一份内容，可以放到一批里。
             if dst_key == norm_rel(ACTION_EFFECT_PATH) and owner is not None:
-                other = accepted[owner[0]]
-                other_label = other.original.label if other.original else "另一项"
-                conflict = (f"「{original.label} → {target.label}」与"
-                            f"「{other_label}」同一批都要修改动作特效，"
-                            "请分次应用。")
-                break
+                same_style = (src_key.startswith("style:")
+                              and src_key == owner[1])
+                if not same_style:
+                    other = accepted[owner[0]]
+                    other_label = other.original.label if other.original else "另一项"
+                    conflict = (f"「{original.label} → {target.label}」与"
+                                f"「{other_label}」同一批都要修改动作特效，"
+                                "请分次应用。")
+                    break
             if owner is not None and owner[1] != src_key:
                 other = accepted[owner[0]]
                 other_label = other.original.label if other.original else "另一项"

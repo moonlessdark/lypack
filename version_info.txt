@@ -2,8 +2,8 @@
 # 如需改成自己的名字，修改 CompanyName / LegalCopyright 即可。
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(2, 0, 1, 0),
-    prodvers=(2, 0, 1, 0),
+    filevers=(2, 1, 0, 0),
+    prodvers=(2, 1, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -16,12 +16,12 @@ VSVersionInfo(
       StringTable('080404B0', [
         StringStruct('CompanyName', '蓝羽工具项目'),
         StringStruct('FileDescription', '蓝羽 · 九阴资源包工具'),
-        StringStruct('FileVersion', '2.0.1.0'),
+        StringStruct('FileVersion', '2.1.0.0'),
         StringStruct('InternalName', 'LYPackTool'),
         StringStruct('LegalCopyright', 'Copyright (C) 2026 蓝羽工具项目'),
         StringStruct('OriginalFilename', 'LYPackTool.exe'),
         StringStruct('ProductName', '蓝羽 · 九阴资源包工具'),
-        StringStruct('ProductVersion', '2.0.1.0'),
+        StringStruct('ProductVersion', '2.1.0.0'),
         StringStruct('Comments', '免费工具，仅供学习与个人娱乐使用')
       ])
     ]),
