@@ -337,7 +337,7 @@ def write_entries(res_dir: str | Path,
                 path.unlink(missing_ok=True)
             else:
                 _write_atomic(path, previous)
-        except OSError:
+        except (OSError, OverlayError):
             pass
         raise
     return path.stat().st_size
