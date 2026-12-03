@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+.idea/
+demo/
+*.BAK
+*.package.tmp
+*.package.tmpdata
+build/
+dist/
+*.spec

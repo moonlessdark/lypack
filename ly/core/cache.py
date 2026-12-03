@@ -35,7 +35,8 @@ INDEX_CACHE_SCHEMA = 1
 # 14：外观风格改为从 book_fwz_* / condition.ini CardRec 自动解析。
 # 15：目录记录外观风格显示名；外观风格改为按 wuji.ini 自动发现。
 # 16：风物志饰品逻辑键按 ini\card\<键>.ini 的 Model= 解析（修复背部/手部误报缺失）。
-CATALOG_CACHE_SCHEMA = 16
+# 17：ArtItem 记录 model_refs（模型字段所在表/段/键），供 alias 精确改写。
+CATALOG_CACHE_SCHEMA = 17
 
 
 def cache_root() -> Path:

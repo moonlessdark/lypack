@@ -43,7 +43,7 @@ from .catalog import (
     parse_key_values,
     read_asset_bytes,
 )
-from . import appearance, backupmeta
+from . import aliasplan, appearance, backupmeta, iniedit, transaction
 from .backup import ensure_original, original_path
 from .effectplan import (
     ACTION_EFFECT_PATH,
@@ -68,6 +68,13 @@ EFFECT_MODE_CARD = "card"
 EFFECT_MODE_PERSISTENT = "persistent"
 EFFECT_MODE_STYLE = "style"
 
+MODE_FILE = "file"
+MODE_ALIAS = "alias"
+
+
+class SwapError(Exception):
+    """换装写回前的预检错误，可直接展示给用户。"""
+
 
 # --------------------------------------------------------------------------- #
 # 执行替换
@@ -90,6 +97,13 @@ class SwapPlan:
     effect_patches: list[dict] = field(default_factory=list)
     # 本计划实际使用的特效模式（card / persistent / style），供记录与重新应用。
     effect_mode: str = EFFECT_MODE_CARD
+    # file：复制模型文件；alias：只改数据表里的模型指向。
+    mode: str = MODE_FILE
+    # alias 要写入的 ini 行：path / section / key / original / applied。
+    model_patches: list[dict] = field(default_factory=list)
+    # 为什么没有走 alias（供界面提示；不是错误）。
+    mode_reason: str = ""
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -300,6 +314,82 @@ def _plan_action_effect(
     return ACTION_EFFECT_PATH, text.encode("utf-8"), Path(hit[0])
 
 
+@dataclass
+class _EffectPlan:
+    """模型替换与 alias 共用的特效规划结果。"""
+
+    replacements: list[tuple[str, str]] = field(default_factory=list)
+    payloads: dict[str, bytes] = field(default_factory=dict)
+    packages: list[Path] = field(default_factory=list)
+    unresolved: list[str] = field(default_factory=list)
+    style_id: str = ""
+    style_label: str = ""
+    effect_patches: list[dict] = field(default_factory=list)
+
+
+def _plan_effects(catalog: Catalog, original: ArtItem, target: ArtItem,
+                  effect_mode: str) -> _EffectPlan:
+    """规划动作特效；文件替换和模型指向共用同一套逻辑。"""
+    res = catalog.res_dir
+    plan = _EffectPlan()
+    style: appearance.AppearanceStyle | None = None
+    if effect_mode == EFFECT_MODE_STYLE:
+        plan.style_id = (appearance.style_for_item_key(original.key, res)
+                         or appearance.style_for_item_key(target.key, res))
+        if plan.style_id:
+            style = appearance.get_style(plan.style_id, res)
+            plan.style_label = appearance.style_label(plan.style_id, res)
+        if not plan.style_id or style is None or not style.effects:
+            plan.unresolved.append(
+                f"「{original.label} → {target.label}」没有已知外观武技映射，"
+                "无法应用“整套外观武技”。")
+
+    # 动作特效：
+    # - “常驻饰品”刻意跳过，只保留模型自带 EffectModel；
+    # - “整套外观武技”替换默认技能特效，不复制 card<ID>；
+    # - 其它模式沿用卡牌动作特效的复制/清理。
+    if effect_mode == EFFECT_MODE_STYLE and style is not None:
+        hit = find_asset_exact(res, ACTION_EFFECT_PATH)
+        if hit is None:
+            plan.unresolved.append(
+                f"资源包中找不到 {ACTION_EFFECT_PATH}，无法应用整套外观武技。")
+        else:
+            data = read_asset(res, ACTION_EFFECT_PATH)
+            if data is None:
+                plan.unresolved.append(
+                    f"无法读取 {ACTION_EFFECT_PATH}，无法应用整套外观武技。")
+            else:
+                text, changed, originals = apply_style_effects(
+                    decode_text(data), plan.style_id, style=style)
+                if changed:
+                    effect_pkg = Path(hit[0])
+                    plan.replacements.append(
+                        (ACTION_EFFECT_PATH, f"style:{plan.style_id}"))
+                    plan.payloads[norm_rel(ACTION_EFFECT_PATH)] = \
+                        text.encode("utf-8")
+                    if effect_pkg not in plan.packages:
+                        plan.packages.append(effect_pkg)
+                    plan.effect_patches.append({
+                        "path": ACTION_EFFECT_PATH,
+                        "style": plan.style_id,
+                        "originals": originals,
+                    })
+                else:
+                    plan.unresolved.append(
+                        f"外观武技「{plan.style_label or plan.style_id}」"
+                        "没有可替换的默认特效块。")
+    elif effect_mode != EFFECT_MODE_PERSISTENT:
+        effect = _plan_action_effect(res, original, target)
+        if effect is not None:
+            effect_path, effect_data, effect_pkg = effect
+            plan.replacements.append(
+                (effect_path, f"card-effect:{target.qname}"))
+            plan.payloads[norm_rel(effect_path)] = effect_data
+            if effect_pkg not in plan.packages:
+                plan.packages.append(effect_pkg)
+    return plan
+
+
 def plan_swap(catalog: Catalog, original: ArtItem, target: ArtItem,
               *, gender: str | None = None,
               part_scope: str = "all",
@@ -325,21 +415,7 @@ def plan_swap(catalog: Catalog, original: ArtItem, target: ArtItem,
     unresolved: list[str] = []
     package: Path | None = None
     packages: list[Path] = []
-    style_id = ""
-    style_label = ""
-    style: appearance.AppearanceStyle | None = None
-    effect_patches: list[dict] = []
     same_item = original.key == target.key
-    if effect_mode == EFFECT_MODE_STYLE:
-        style_id = (appearance.style_for_item_key(original.key, res)
-                    or appearance.style_for_item_key(target.key, res))
-        if style_id:
-            style = appearance.get_style(style_id, res)
-            style_label = appearance.style_label(style_id, res)
-        if not style_id or style is None or not style.effects:
-            unresolved.append(
-                f"「{original.label} → {target.label}」没有已知外观武技映射，"
-                "无法应用“整套外观武技”。")
 
     # 整套外观模式允许“当前物品 → 同一物品”，只应用技能特效、不改模型。
     model_pairs = [] if same_item else _paired_models(original, target, chosen,
@@ -375,47 +451,13 @@ def plan_swap(catalog: Catalog, original: ArtItem, target: ArtItem,
                 if dest_pkg not in packages:
                     packages.append(dest_pkg)
 
-    # 动作特效：
-    # - “常驻饰品”刻意跳过，只保留模型自带 EffectModel；
-    # - “整套外观武技”替换默认技能特效，不复制 card<ID>；
-    # - 其它模式沿用卡牌动作特效的复制/清理。
-    if effect_mode == EFFECT_MODE_STYLE and style is not None:
-        hit = find_asset_exact(res, ACTION_EFFECT_PATH)
-        if hit is None:
-            unresolved.append(
-                f"资源包中找不到 {ACTION_EFFECT_PATH}，无法应用整套外观武技。")
-        else:
-            data = read_asset(res, ACTION_EFFECT_PATH)
-            if data is None:
-                unresolved.append(
-                    f"无法读取 {ACTION_EFFECT_PATH}，无法应用整套外观武技。")
-            else:
-                text, changed, originals = apply_style_effects(
-                    decode_text(data), style_id, style=style)
-                if changed:
-                    effect_pkg = Path(hit[0])
-                    replacements.append(
-                        (ACTION_EFFECT_PATH, f"style:{style_id}"))
-                    payloads[norm_rel(ACTION_EFFECT_PATH)] = text.encode("utf-8")
-                    if effect_pkg not in packages:
-                        packages.append(effect_pkg)
-                    effect_patches.append({
-                        "path": ACTION_EFFECT_PATH,
-                        "style": style_id,
-                        "originals": originals,
-                    })
-                else:
-                    unresolved.append(
-                        f"外观武技「{style_label or style_id}」"
-                        "没有可替换的默认特效块。")
-    elif effect_mode != EFFECT_MODE_PERSISTENT:
-        effect = _plan_action_effect(res, original, target)
-        if effect is not None:
-            effect_path, effect_data, effect_pkg = effect
-            replacements.append((effect_path, f"card-effect:{target.qname}"))
-            payloads[norm_rel(effect_path)] = effect_data
-            if effect_pkg not in packages:
-                packages.append(effect_pkg)
+    effects = _plan_effects(catalog, original, target, effect_mode)
+    replacements.extend(effects.replacements)
+    payloads.update(effects.payloads)
+    unresolved.extend(effects.unresolved)
+    for effect_pkg in effects.packages:
+        if effect_pkg not in packages:
+            packages.append(effect_pkg)
 
     seen: set[str] = set()
     deduped: list[tuple[str, str]] = []
@@ -440,8 +482,74 @@ def plan_swap(catalog: Catalog, original: ArtItem, target: ArtItem,
                     additions=deduped_add, unresolved=unresolved,
                     original=original, target=target,
                     packages=packages or [package or (res / OBJ_PACKAGE)],
-                    style_id=style_id, style_label=style_label,
-                    effect_patches=effect_patches, effect_mode=effect_mode)
+                    style_id=effects.style_id, style_label=effects.style_label,
+                    effect_patches=effects.effect_patches,
+                    effect_mode=effect_mode, mode=MODE_FILE)
+
+
+def _alias_scope(original: ArtItem, target: ArtItem, part_scope: str) -> str:
+    """部件选择只对风物志服装生效；其它类型沿用整套。"""
+    if (original.subcategory == SUB_CARD_CLOTHING
+            and target.subcategory == SUB_CARD_CLOTHING):
+        return part_scope
+    return "all"
+
+
+def _alias_genders(original: ArtItem, target: ArtItem,
+                   gender: str | None) -> list[str]:
+    """alias 要改哪些性别的字段：服装按选择性别，其它类型男女都看。"""
+    if original.category == CATEGORY_CLOTHING:
+        return [_pick_gender(original, target, gender)]
+    shared = [g for g in ("male", "female")
+              if g in original.model_refs and g in target.model_refs]
+    # 没有共同性别时仍返回默认两项，让 aliasplan 生成具体缺失原因。
+    return shared or ["male", "female"]
+
+
+def _build_alias_plan(catalog: Catalog, original: ArtItem, target: ArtItem,
+                     result: aliasplan.AliasResult,
+                     effect_mode: str) -> SwapPlan:
+    """把 alias 行补丁和特效补丁合并成一个 SwapPlan。"""
+    effects = _plan_effects(catalog, original, target, effect_mode)
+    seen: set[str] = set()
+    deduped: list[tuple[str, str]] = []
+    for dst, src in effects.replacements:
+        key = norm_rel(dst)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        deduped.append((dst, src))
+    packages = list(result.packages)
+    for package in effects.packages:
+        if package not in packages:
+            packages.append(package)
+    return SwapPlan(
+        package=(result.packages[0] if result.packages
+                 else catalog.res_dir / OBJ_PACKAGE),
+        replacements=deduped, payloads=effects.payloads,
+        original=original, target=target,
+        packages=packages or [catalog.res_dir / OBJ_PACKAGE],
+        style_id=effects.style_id, style_label=effects.style_label,
+        effect_patches=effects.effect_patches, effect_mode=effect_mode,
+        mode=MODE_ALIAS, model_patches=list(result.patches),
+        warnings=list(result.warnings))
+
+
+def plan_alias(catalog: Catalog, original: ArtItem, target: ArtItem,
+               *, gender: str | None = None, part_scope: str = "all",
+               effect_mode: str = EFFECT_MODE_CARD,
+               context: aliasplan.AliasContext | None = None
+               ) -> SwapPlan | None:
+    """尝试生成模型指向计划；不满足条件返回 None，由调用方回退文件替换。"""
+    ctx = context or aliasplan.AliasContext(catalog)
+    genders = _alias_genders(original, target, gender)
+    scope = _alias_scope(original, target, part_scope)
+    result = ctx.plan(original, target, genders=genders, part_scope=scope)
+    if result.blockers or not result.patches:
+        return None
+    plan = _build_alias_plan(catalog, original, target, result, effect_mode)
+    # alias 记录只回滚 ini 行；带特效的替换统一走文件模式。
+    return None if plan.replacements else plan
 
 
 def plan_batch(
@@ -452,6 +560,7 @@ def plan_batch(
     part_scope: str = "all",
     effect_mode: str = EFFECT_MODE_CARD,
     effect_modes: list[str] | None = None,
+    prefer_alias: bool = False,
 ) -> BatchPlan:
     """合并多组替换，并检查目标条目冲突。
 
@@ -461,6 +570,7 @@ def plan_batch(
     accepted: list[SwapPlan] = []
     conflicts: list[str] = []
     owners: dict[str, tuple[int, str]] = {}
+    alias_ctx = aliasplan.AliasContext(catalog) if prefer_alias else None
 
     for index, (original, target) in enumerate(pairs):
         error = validate_pair(original, target, gender)
@@ -470,36 +580,85 @@ def plan_batch(
         mode = (effect_modes[index]
                 if effect_modes and index < len(effect_modes) and effect_modes[index]
                 else effect_mode)
-        plan = plan_swap(catalog, original, target, gender=gender,
-                         part_scope=part_scope, effect_mode=mode)
+        plan: SwapPlan | None = None
+        fallback_reason = ""
+        if alias_ctx is not None and original.key != target.key:
+            genders = _alias_genders(original, target, gender)
+            scope = _alias_scope(original, target, part_scope)
+            result = alias_ctx.plan(original, target, genders=genders,
+                                    part_scope=scope)
+            if not result.blockers and result.patches:
+                alias_plan = _build_alias_plan(
+                    catalog, original, target, result, mode)
+                # alias 记录只回滚 ini 行；如果还要同步动作特效/整套武技，
+                # 继续走文件替换，避免一条记录混合两种回滚方式。
+                if alias_plan.replacements:
+                    fallback_reason = (
+                        "该资源需要同步特效，改用文件替换以支持完整回滚")
+                else:
+                    plan = alias_plan
+            elif result.blockers:
+                fallback_reason = "；".join(result.blockers)
+            else:
+                # 模型数据已经等于目标（例如之前已经 alias 成同一外观），
+                # 或按部件没有任何可改内容。此时绝不能回退文件替换，
+                # 否则会把目标模型文件再复制进当前目录，产生无意义的 GB 级写入。
+                continue
+        if plan is None:
+            plan = plan_swap(catalog, original, target, gender=gender,
+                             part_scope=part_scope, effect_mode=mode)
+            plan.mode_reason = fallback_reason
+
         claims: dict[str, str] = {}
         conflict = ""
-        for dst, src in plan.replacements:
-            dst_key, src_key = norm_rel(dst), norm_rel(src)
-            if dst_key in claims and claims[dst_key] != src_key:
-                conflict = (f"「{original.label} → {target.label}」内部有重复目标：{dst}")
-                break
-            claims[dst_key] = src_key
-            owner = owners.get(dst_key)
-            # 动作特效是整张 actioneffect.xml：同一批多项都基于同一份原文件
-            # 生成新内容，最后只会保留一份。强制分次应用，避免静默丢特效。
-            # 例外：同一套外观武技的多次应用生成的是同一份内容，可以放到一批里。
-            if dst_key == norm_rel(ACTION_EFFECT_PATH) and owner is not None:
-                same_style = (src_key.startswith("style:")
-                              and src_key == owner[1])
-                if not same_style:
+        if plan.mode == MODE_ALIAS:
+            for patch in plan.model_patches:
+                dst_key = (f"alias|{norm_rel(patch.get('path', ''))}|"
+                           f"{str(patch.get('section', '')).lower()}|"
+                           f"{str(patch.get('key', '')).lower()}")
+                src_key = norm_rel(str(patch.get("applied", "")))
+                if dst_key in claims and claims[dst_key] != src_key:
+                    conflict = (f"「{original.label} → {target.label}」"
+                                "内部有重复的模型数据行")
+                    break
+                claims[dst_key] = src_key
+                owner = owners.get(dst_key)
+                if owner is not None:
                     other = accepted[owner[0]]
                     other_label = other.original.label if other.original else "另一项"
                     conflict = (f"「{original.label} → {target.label}」与"
-                                f"「{other_label}」同一批都要修改动作特效，"
+                                f"「{other_label}」都要修改同一数据行 "
+                                f"{patch.get('section')}/{patch.get('key')}，"
                                 "请分次应用。")
                     break
-            if owner is not None and owner[1] != src_key:
-                other = accepted[owner[0]]
-                other_label = other.original.label if other.original else "另一项"
-                conflict = (f"「{original.label} → {target.label}」与"
-                            f"「{other_label}」都要修改 {dst}，无法同时应用。")
-                break
+        if not conflict:
+            for dst, src in plan.replacements:
+                dst_key, src_key = norm_rel(dst), norm_rel(src)
+                if dst_key in claims and claims[dst_key] != src_key:
+                    conflict = (f"「{original.label} → {target.label}」"
+                                f"内部有重复目标：{dst}")
+                    break
+                claims[dst_key] = src_key
+                owner = owners.get(dst_key)
+                # 动作特效是整张 actioneffect.xml：同一批多项都基于同一份原文件
+                # 生成新内容，最后只会保留一份。强制分次应用，避免静默丢特效。
+                # 例外：同一套外观武技的多次应用生成的是同一份内容，可以放到一批里。
+                if dst_key == norm_rel(ACTION_EFFECT_PATH) and owner is not None:
+                    same_style = (src_key.startswith("style:")
+                                  and src_key == owner[1])
+                    if not same_style:
+                        other = accepted[owner[0]]
+                        other_label = other.original.label if other.original else "另一项"
+                        conflict = (f"「{original.label} → {target.label}」与"
+                                    f"「{other_label}」同一批都要修改动作特效，"
+                                    "请分次应用。")
+                        break
+                if owner is not None and owner[1] != src_key:
+                    other = accepted[owner[0]]
+                    other_label = other.original.label if other.original else "另一项"
+                    conflict = (f"「{original.label} → {target.label}」与"
+                                f"「{other_label}」都要修改 {dst}，无法同时应用。")
+                    break
         if conflict:
             conflicts.append(conflict)
             continue
@@ -512,6 +671,35 @@ def plan_batch(
     return BatchPlan(package=package, plans=accepted, conflicts=conflicts)
 
 
+def _check_disk_space(res: Path,
+                      prepared: dict[Path, tuple[dict[int, bytes],
+                                                  list[WriteEntry]]],
+                      *, backup: bool) -> None:
+    """写入前估算空间，避免写到一半才发现磁盘不足。
+
+    估算偏保守：新包按“原包大小 + 新内容大小 + 16MB”计算；首次写入还会
+    额外复制一份 ``orig_bak``。空间不足时直接拒绝，不创建任何临时文件。
+    """
+    needed = 0
+    for pkg_path, (repl_map, add_entries) in prepared.items():
+        try:
+            current = pkg_path.stat().st_size
+        except OSError as exc:
+            raise SwapError(f"无法读取资源包大小：{pkg_path.name}：{exc}") from exc
+        needed += current + 16 * 1024 * 1024
+        needed += sum(len(payload) for payload in repl_map.values())
+        needed += sum(len(entry.read()) for entry in add_entries)
+        if backup and not original_path(pkg_path).is_file():
+            needed += current
+    free = transaction.free_space(res)
+    if free and needed > free:
+        raise SwapError(
+            "磁盘可用空间不足，已停止写入。\n"
+            f"预计需要：{needed / (1024 ** 3):.2f} GB\n"
+            f"当前可用：{free / (1024 ** 3):.2f} GB\n"
+            "请清理磁盘或分批应用。")
+
+
 def apply_batch(
     catalog: Catalog,
     batch: BatchPlan,
@@ -521,14 +709,30 @@ def apply_batch(
     backup_keep: int = 5,
     on_backup: Callable[[Path], None] | None = None,
 ) -> tuple[list[tuple[SwapPlan, int]], list[str]]:
-    """按目标包分组：每个包一次读取、一次写入、一次备份。"""
-    res = catalog.res_dir
+    """预检全部包后一次性事务提交；任何一步失败都不留下半套修改。"""
+    res = Path(catalog.res_dir)
     log: list[str] = []
     if not batch.plans:
         return [], log
+    if batch.conflicts:
+        raise SwapError("\n".join(batch.conflicts))
+
+    try:
+        recovered = transaction.recover_pending(res)
+    except transaction.TransactionError as exc:
+        raise SwapError(str(exc)) from exc
+    if recovered:
+        log.extend(recovered)
+    orphans = transaction.cleanup_orphan_temps(res)
+    if orphans:
+        log.append(f"已清理 {orphans} 个上次残留的临时包。")
 
     groups: dict[Path, list[tuple[int, str, str, bytes | None]]] = {}
     additions: dict[Path, list[tuple[int, str, bytes]]] = {}
+    alias_entries: dict[Path, dict[str, list[tuple[int, dict]]]] = {}
+    counts = [0] * len(batch.plans)
+
+    # 1) 只做规划与来源校验，不写任何文件。
     for index, plan in enumerate(batch.plans):
         add_names = {norm_rel(dst) for _pkg, dst, _src, _data in plan.additions}
         for dst_name, src_name in plan.replacements:
@@ -536,40 +740,48 @@ def apply_batch(
                 continue
             hit = find_asset_exact(res, dst_name)
             if hit is None:
-                log.append(f"跳过（包内不存在）：{dst_name}")
-                continue
+                raise SwapError(
+                    f"「{plan.original.label if plan.original else '?'}」"
+                    f"的目标条目不存在：{dst_name}")
             payload = plan.payloads.get(norm_rel(dst_name))
             groups.setdefault(Path(hit[0]), []).append(
                 (index, dst_name, src_name, payload))
         for pkg, dst_name, _src_name, data in plan.additions:
             additions.setdefault(Path(pkg), []).append((index, dst_name, data))
+        if plan.mode == MODE_ALIAS:
+            for patch in plan.model_patches:
+                rel = str(patch.get("path", ""))
+                hit = find_asset_exact(res, rel)
+                if hit is None:
+                    raise SwapError(f"模型数据表不存在：{rel}")
+                pkg_path = Path(hit[0])
+                alias_entries.setdefault(pkg_path, {}).setdefault(
+                    norm_rel(rel), []).append((index, patch))
+                if pkg_path not in plan.packages:
+                    plan.packages.append(pkg_path)
 
-    package_paths = list(dict.fromkeys(list(groups) + list(additions)))
+    package_paths = list(dict.fromkeys(
+        list(groups) + list(additions) + list(alias_entries)))
     if not package_paths:
         return [], log
 
-    counts = [0] * len(batch.plans)
-    total_groups = len(package_paths)
-    for group_no, pkg_path in enumerate(package_paths, 1):
+    # 2) 在内存里生成每个包的新内容；这一步仍不写盘。
+    prepared: dict[Path, tuple[dict[int, bytes], list[WriteEntry]]] = {}
+    for pkg_path in package_paths:
         if not pkg_path.is_file():
-            log.append(f"跳过（资源包不存在）：{pkg_path.name}")
-            continue
+            raise SwapError(f"资源包不存在：{pkg_path.name}")
         pkg = PckPackage.open(pkg_path)
         try:
-            entries_by_name = {
-                norm_rel(e.name): e for e in pkg.entries
-            }
+            entries_by_name = {norm_rel(e.name): e for e in pkg.entries}
             repl_map: dict[int, bytes] = {}
             for index, dst_name, src_name, payload in groups.get(pkg_path, []):
                 entry = entries_by_name.get(norm_rel(dst_name))
                 if entry is None:
-                    log.append(f"跳过（包内不存在）：{dst_name}")
-                    continue
+                    raise SwapError(f"包内条目不存在：{pkg_path.name} :: {dst_name}")
                 if payload is None:
                     payload = read_asset(res, src_name)
                 if payload is None:
-                    log.append(f"跳过（来源不存在）：{src_name}")
-                    continue
+                    raise SwapError(f"来源条目不存在：{src_name}")
                 repl_map[entry.index] = payload
                 counts[index] += 1
 
@@ -581,39 +793,116 @@ def apply_batch(
                 if entry is not None:
                     # 计划后被其他修改补上了，退化成替换，避免重名条目
                     repl_map[entry.index] = data
-                elif key in added_names:
-                    pass
-                else:
+                elif key not in added_names:
                     added_names.add(key)
                     add_entries.append(WriteEntry(dst_name, data))
                 counts[index] += 1
 
-            if not repl_map and not add_entries:
-                continue
+            for entry_path, rows in alias_entries.get(pkg_path, {}).items():
+                entry = entries_by_name.get(entry_path)
+                if entry is None:
+                    raise SwapError(
+                        f"包内数据表不存在：{pkg_path.name} :: {entry_path}")
+                current = pkg.read_entry(entry)
+                unique_rows: list[tuple[int, dict]] = []
+                seen: dict[tuple[str, str], dict] = {}
+                for index, patch in rows:
+                    claim = (str(patch.get("section", "")).lower(),
+                             str(patch.get("key", "")).lower())
+                    previous = seen.get(claim)
+                    if previous is not None:
+                        if (norm_rel(str(previous.get("applied", "")))
+                                != norm_rel(str(patch.get("applied", "")))):
+                            raise SwapError(
+                                "同一数据行出现不同修改，请分次应用："
+                                f"{pkg_path.name} :: "
+                                f"{patch.get('section')}/{patch.get('key')}")
+                        counts[index] += 1
+                        continue
+                    seen[claim] = patch
+                    unique_rows.append((index, patch))
+                try:
+                    repl_map[entry.index] = iniedit.apply_patches(
+                        current, [patch for _index, patch in unique_rows])
+                except iniedit.IniPatchError as exc:
+                    raise SwapError(str(exc)) from exc
+                for index, _patch in unique_rows:
+                    counts[index] += 1
 
-            if backup:
-                original = ensure_original(pkg_path)
-                if original is not None:
-                    log.append(f"已保存原始备份：{original.name}")
-                # 不再为每次应用复制整包快照；只保留首次的 orig_bak。
-                target = original or original_path(pkg_path)
-                if target.is_file() and on_backup is not None:
-                    on_backup(target)
-
-            rewrite_package(pkg, repl_map, additions=add_entries,
-                            level=6, progress=progress,
-                            stage=getattr(progress, "stage", None),
-                            before_replace=pkg.close)
-            backupmeta.record_written(pkg_path)
-            if total_groups > 1 and progress:
-                progress(group_no, total_groups, pkg_path.name)
+            if repl_map or add_entries:
+                prepared[pkg_path] = (repl_map, add_entries)
         finally:
             pkg.close()
 
+    if not prepared:
+        return [], log
+
+    # 3) 空间预检 + 原始备份 + 生成临时包 + 事务提交。
+    _check_disk_space(res, prepared, backup=backup)
+    txn_items: list[tuple[Path, Path]] = []
+    temps: list[Path] = []
+    try:
+        for pkg_path, (repl_map, add_entries) in prepared.items():
+            if backup:
+                if progress:
+                    progress.stage(f"正在保存原始备份：{pkg_path.name}")
+                original = ensure_original(pkg_path)
+                if original is not None:
+                    log.append(f"已保存原始备份：{original.name}")
+                target = original or original_path(pkg_path)
+                if target.is_file() and on_backup is not None:
+                    on_backup(target)
+            tmp = transaction.new_path(pkg_path)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError as exc:
+                raise SwapError(f"无法清理旧临时包 {tmp.name}：{exc}") from exc
+            pkg = PckPackage.open(pkg_path)
+            try:
+                rewrite_package(
+                    pkg, repl_map, additions=add_entries, level=6,
+                    progress=progress,
+                    stage=getattr(progress, "stage", None),
+                    should_cancel=getattr(progress, "cancelled", None),
+                    dest=tmp, replace=False)
+            finally:
+                pkg.close()
+            temps.append(tmp)
+            txn_items.append((pkg_path, tmp))
+
+        txn = transaction.PackageTransaction(res, txn_items)
+        txn.commit(
+            progress=progress,
+            should_cancel=getattr(progress, "cancelled", None))
+    except Exception:
+        for tmp in temps:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+    for pkg_path, _tmp in txn_items:
+        backupmeta.record_written(pkg_path)
     clear_asset_index(res)
-    applied = [(plan, counts[i]) for i, plan in enumerate(batch.plans) if counts[i] > 0]
+
+    applied = [(plan, counts[i]) for i, plan in enumerate(batch.plans)
+               if counts[i] > 0]
     total = sum(counts)
-    log.append(f"完成，共替换 {total} 个资源（{len(groups)} 个包）。")
+    alias_count = sum(
+        len(plan.model_patches) for plan, _count in applied
+        if plan.mode == MODE_ALIAS)
+    file_count = max(0, total - alias_count)
+    if file_count and alias_count:
+        log.append(
+            f"完成：文件替换 {file_count} 个资源，模型指向 {alias_count} 个字段"
+            f"（{len(prepared)} 个包）。")
+    elif alias_count:
+        log.append(
+            f"完成：模型指向 {alias_count} 个字段（{len(prepared)} 个包）。")
+    else:
+        log.append(
+            f"完成，共替换 {total} 个资源（{len(prepared)} 个包）。")
     return applied, log
 
 

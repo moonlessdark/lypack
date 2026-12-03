@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import backup as backup_util
-from . import backupmeta, effectplan
+from . import backupmeta, effectplan, iniedit, transaction
 from .history import SwapRecord
 from .pck import PckPackage, WriteEntry, rewrite_package
 from .respaths import clear_asset_index, decode_text, find_asset_exact
@@ -45,6 +45,36 @@ class RestoreResult:
 
 def _norm(name: str) -> str:
     return (name or "").replace("/", "\\").lower()
+
+
+def _patch_key(patch: dict) -> str:
+    return (f"{_norm(str(patch.get('path', '')))}|"
+            f"{str(patch.get('section', '')).lower()}|"
+            f"{str(patch.get('key', '')).lower()}")
+
+
+def patch_label(patch: dict) -> str:
+    path = Path(str(patch.get("path", ""))).name
+    return f"{path} [{patch.get('section')}/{patch.get('key')}]"
+
+
+def record_packages(res_dir: str | Path, record: SwapRecord) -> list[Path]:
+    """返回一条换装记录涉及的全部资源包（模型条目 + alias 数据表）。"""
+    res_dir = Path(res_dir)
+    packages: list[Path] = []
+    for dst, _src in record.replacements:
+        hit = find_asset_exact(res_dir, dst)
+        if hit is not None:
+            package = Path(hit[0])
+            if package not in packages:
+                packages.append(package)
+    for patch in getattr(record, "model_patches", []):
+        hit = find_asset_exact(res_dir, str(patch.get("path", "")))
+        if hit is not None:
+            package = Path(hit[0])
+            if package not in packages:
+                packages.append(package)
+    return packages
 
 
 def entry_names(record: SwapRecord) -> list[str]:
@@ -71,9 +101,8 @@ def record_touches_packages(res_dir: str | Path, record: SwapRecord,
                             packages: list[Path]) -> bool:
     """记录是否修改了这些包里的条目，或声明使用了这些包。"""
     paths, names = package_scope(packages)
-    for dst, _src in record.replacements:
-        hit = find_asset_exact(res_dir, dst)
-        if hit is not None and str(Path(hit[0])).lower() in paths:
+    for package in record_packages(res_dir, record):
+        if str(package).lower() in paths:
             return True
     if record.packages:
         return bool({name.lower() for name in record.packages} & names)
@@ -118,12 +147,14 @@ def outside_record(res_dir: str | Path, record: SwapRecord,
 
     replacements = [(dst, src) for dst, src in record.replacements
                     if outside(dst)]
-    if not replacements:
-        return None
     patches = [patch for patch in record.effect_patches
                if outside(str(patch.get("path", "")))]
+    model_patches = [patch for patch in getattr(record, "model_patches", [])
+                     if outside(str(patch.get("path", "")))]
+    if not replacements and not patches and not model_patches:
+        return None
     return replace(record, replacements=replacements,
-                   effect_patches=patches)
+                   effect_patches=patches, model_patches=model_patches)
 
 
 def _claims(record: SwapRecord) -> dict[str, set[str] | None]:
@@ -153,6 +184,10 @@ def _claims(record: SwapRecord) -> dict[str, set[str] | None]:
             claims[key] = set(blocks)
         elif claims[key] is not None:
             claims[key].update(blocks)
+    for patch in getattr(record, "model_patches", []):
+        key = _patch_key(patch)
+        if key:
+            claims[key] = None
     return claims
 
 
@@ -168,6 +203,8 @@ def find_conflicts(
     返回 ``[(冲突记录, 冲突条目名), ...]``。
     """
     display = {_norm(name): name for name in entry_names(record)}
+    for patch in getattr(record, "model_patches", []):
+        display.setdefault(_patch_key(patch), patch_label(patch))
     wanted = _claims(record)
     conflicts: list[tuple[SwapRecord, list[str]]] = []
     for other in current_records:
@@ -205,23 +242,25 @@ def restore_record(
     - 两边都不存在的条目（当年就未写入）会记入 ``skipped``；
     - 当前包有、原始备份没有的条目无法确定原样，直接报错且不写入。
     """
+    if getattr(record, "model_patches", None):
+        raise RecoverError(
+            "模型指向记录请使用 restore_record_in_res()，"
+            "它会按数据表所在包自动定位。")
     return _restore_package(
         Path(package), record, names or entry_names(record),
         progress=progress, should_cancel=should_cancel,
         backup_keep=backup_keep, level=level, on_snapshot=on_snapshot)
 
 
-def _restore_package(
-    package: Path,
-    record: SwapRecord,
-    names: list[str],
-    *,
-    progress: Callable[[int, int, str], None] | None = None,
-    should_cancel: Callable[[], bool] | None = None,
-    backup_keep: int = backup_util.DEFAULT_KEEP,
-    level: int = 6,
-    on_snapshot: Callable[[Path], None] | None = None,
-) -> RestoreResult:
+def _build_restore_payload(package: Path, record: SwapRecord,
+                           names: list[str]
+                           ) -> tuple[Path, dict[int, bytes], list[WriteEntry],
+                                      set[str], list[str], list[str]]:
+    """计算一个包要恢复的条目，不写盘。
+
+    返回 ``(orig_bak, restore_map, additions, remove_names, restored, skipped)``。
+    调用方可以先校验所有包，再统一事务写入。
+    """
     if not package.is_file():
         raise RecoverError(f"当前资源包不存在：{package.name}")
 
@@ -243,7 +282,6 @@ def _restore_package(
     restore_map: dict[int, bytes] = {}
     added: list[WriteEntry] = []
     remove_names: set[str] = set()
-    safety: Path | None = None
 
     current = PckPackage.open(package)
     original = PckPackage.open(source)
@@ -300,11 +338,32 @@ def _restore_package(
 
         if not restored:
             raise RecoverError("这些条目在当前包和原始备份中都不存在，无需恢复。")
+    finally:
+        original.close()
+        current.close()
+    return source, restore_map, added, remove_names, restored, skipped
 
-        safety = backup_util.create_safety(package)
-        if safety is not None and on_snapshot is not None:
-            on_snapshot(safety)
 
+def _restore_package(
+    package: Path,
+    record: SwapRecord,
+    names: list[str],
+    *,
+    progress: Callable[[int, int, str], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+    backup_keep: int = backup_util.DEFAULT_KEEP,
+    level: int = 6,
+    on_snapshot: Callable[[Path], None] | None = None,
+) -> RestoreResult:
+    source, restore_map, added, remove_names, restored, skipped = \
+        _build_restore_payload(package, record, names)
+
+    safety = backup_util.create_safety(package)
+    if safety is not None and on_snapshot is not None:
+        on_snapshot(safety)
+
+    current = PckPackage.open(package)
+    try:
         # 只还原记录涉及的条目，其余压缩流原样搬运，避免重压 3GB 的模型包。
         # added：原始备份有、当前被删的条目；remove_names：换装时追加的贴图。
         rewrite_package(current, restore_map, additions=added,
@@ -312,15 +371,131 @@ def _restore_package(
                         progress=progress, should_cancel=should_cancel,
                         stage=getattr(progress, "stage", None),
                         before_replace=current.close)
-        backupmeta.record_written(package)
     finally:
-        original.close()
         current.close()
-
+    backupmeta.record_written(package)
     clear_asset_index(package.parent)
 
     return RestoreResult(source=source, safety=safety,
                          restored=restored, skipped=skipped, sources=[source])
+
+
+def _restore_alias_record_in_res(
+    res_dir: str | Path,
+    record: SwapRecord,
+    *,
+    progress: Callable[[int, int, str], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+    level: int = 6,
+    on_snapshot: Callable[[Path], None] | None = None,
+) -> RestoreResult:
+    """按 alias 记录只回滚它改过的 ini 行。
+
+    先打开所有包校验当前值，再统一保存安全快照、生成临时包、事务提交；
+    任何一行当前值已被外部修改时整体拒绝，不会出现“恢复一半”。
+    """
+    res_dir = Path(res_dir)
+    patches = list(getattr(record, "model_patches", []) or [])
+    if not patches:
+        raise RecoverError("这条模型指向记录没有可恢复的数据行。")
+    if record.replacements:
+        raise RecoverError(
+            "该记录同时包含模型指向和文件替换，请先恢复文件替换部分。")
+
+    by_path: dict[str, list[dict]] = {}
+    for patch in patches:
+        path = str(patch.get("path", ""))
+        if not path:
+            raise RecoverError("模型指向记录缺少数据表路径。")
+        by_path.setdefault(path, []).append(patch)
+
+    payloads: list[tuple[Path, int, bytes]] = []
+    packages: list[Path] = []
+    opened: dict[Path, PckPackage] = {}
+    try:
+        for path, path_patches in by_path.items():
+            hit = find_asset_exact(res_dir, path)
+            if hit is None:
+                raise RecoverError(f"找不到数据表：{path}")
+            package = Path(hit[0])
+            if package not in packages:
+                packages.append(package)
+            pkg = opened.get(package)
+            if pkg is None:
+                pkg = PckPackage.open(package)
+                opened[package] = pkg
+            entries = {_norm(e.name): e for e in pkg.entries}
+            entry = entries.get(_norm(path))
+            if entry is None:
+                raise RecoverError(f"包内数据表不存在：{package.name} :: {path}")
+            current = pkg.read_entry(entry)
+            try:
+                new_data = iniedit.revert_patches(current, path_patches)
+            except iniedit.IniPatchError as exc:
+                raise RecoverError(
+                    f"{package.name} 的数据表已被其他修改，已停止恢复：\n{exc}"
+                ) from exc
+            payloads.append((package, entry.index, new_data))
+    finally:
+        for pkg in opened.values():
+            pkg.close()
+
+    if not payloads:
+        raise RecoverError("没有可恢复的数据行。")
+
+    safeties: list[Path] = []
+    for package in packages:
+        safety = backup_util.create_safety(package)
+        if safety is None:
+            raise RecoverError(
+                f"无法保存还原前安全快照：{package.name}，已停止恢复。")
+        safeties.append(safety)
+        if on_snapshot is not None:
+            on_snapshot(safety)
+
+    txn_items: list[tuple[Path, Path]] = []
+    temps: list[Path] = []
+    try:
+        for package in packages:
+            pkg = PckPackage.open(package)
+            try:
+                repl_map = {
+                    entry_index: data
+                    for pkg_path, entry_index, data in payloads
+                    if pkg_path == package
+                }
+                tmp = transaction.new_path(package)
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError as exc:
+                    raise RecoverError(
+                        f"无法清理旧临时包 {tmp.name}：{exc}") from exc
+                rewrite_package(
+                    pkg, repl_map, level=level, progress=progress,
+                    stage=getattr(progress, "stage", None),
+                    should_cancel=should_cancel,
+                    dest=tmp, replace=False)
+                temps.append(tmp)
+                txn_items.append((package, tmp))
+            finally:
+                pkg.close()
+        txn = transaction.PackageTransaction(res_dir, txn_items)
+        txn.commit(progress=progress, should_cancel=should_cancel)
+    except Exception:
+        for tmp in temps:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+    for package in packages:
+        backupmeta.record_written(package)
+    clear_asset_index(res_dir)
+    return RestoreResult(
+        source=packages[0], safety=safeties[0] if safeties else None,
+        restored=[patch_label(patch) for patch in patches],
+        sources=packages)
 
 
 def restore_record_in_res(
@@ -340,6 +515,14 @@ def restore_record_in_res(
     原始备份都存在，再逐个包写回，避免恢复到一半才发现某个备份缺失。
     """
     res_dir = Path(res_dir)
+    try:
+        transaction.recover_pending(res_dir)
+    except transaction.TransactionError as exc:
+        raise RecoverError(str(exc)) from exc
+    if getattr(record, "model_patches", None):
+        return _restore_alias_record_in_res(
+            res_dir, record, progress=progress, should_cancel=should_cancel,
+            level=level, on_snapshot=on_snapshot)
     names = entry_names(record)
     if not names:
         raise RecoverError("这条换装记录没有可恢复的包内条目。")
@@ -370,18 +553,60 @@ def restore_record_in_res(
             f"以下资源包已被游戏更新或外部工具修改，原始备份已过期：\n{listed}\n"
             "请先在“改回原来”里重建原始基线。")
 
-    results = [
-        _restore_package(pkg, record, group_names,
-                         progress=progress, should_cancel=should_cancel,
-                         backup_keep=backup_keep, level=level,
-                         on_snapshot=on_snapshot)
-        for pkg, group_names in groups.items()
-    ]
-    primary = results[0]
+    safeties: list[Path] = []
+    prepared = []
+    for pkg, group_names in groups.items():
+        safety = backup_util.create_safety(pkg)
+        if safety is None:
+            raise RecoverError(
+                f"无法保存还原前安全快照：{pkg.name}，已停止恢复。")
+        safeties.append(safety)
+        if on_snapshot is not None:
+            on_snapshot(safety)
+        prepared.append((pkg, _build_restore_payload(pkg, record, group_names)))
+
+    txn_items: list[tuple[Path, Path]] = []
+    temps: list[Path] = []
+    try:
+        for pkg, payload in prepared:
+            source, restore_map, added, remove_names, _restored, _skipped = payload
+            current = PckPackage.open(pkg)
+            try:
+                tmp = transaction.new_path(pkg)
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError as exc:
+                    raise RecoverError(
+                        f"无法清理旧临时包 {tmp.name}：{exc}") from exc
+                rewrite_package(
+                    current, restore_map, additions=added,
+                    remove_names=remove_names, level=level,
+                    progress=progress, should_cancel=should_cancel,
+                    stage=getattr(progress, "stage", None),
+                    dest=tmp, replace=False)
+                temps.append(tmp)
+                txn_items.append((pkg, tmp))
+            finally:
+                current.close()
+        txn = transaction.PackageTransaction(res_dir, txn_items)
+        txn.commit(progress=progress, should_cancel=should_cancel)
+    except Exception:
+        for tmp in temps:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+    for pkg in groups:
+        backupmeta.record_written(pkg)
+    clear_asset_index(res_dir)
+
     return RestoreResult(
-        source=primary.source,
-        safety=primary.safety,
-        restored=[name for result in results for name in result.restored],
-        skipped=skipped + [name for result in results for name in result.skipped],
-        sources=[result.source for result in results],
+        source=prepared[0][1][0],
+        safety=safeties[0] if safeties else None,
+        restored=[name for _pkg, payload in prepared for name in payload[4]],
+        skipped=skipped + [name for _pkg, payload in prepared
+                           for name in payload[5]],
+        sources=[payload[0] for _pkg, payload in prepared],
     )

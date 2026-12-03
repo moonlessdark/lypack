@@ -1647,8 +1647,93 @@ class SwapTab(tk.Frame):
         if src is None and dst is None:
             messagebox.showinfo("提示", "记录中的装备已不在当前数据里。", parent=self)
 
+    def _restore_alias_history_record(self, res_dir: Path,
+                                      rec: SwapRecord) -> None:
+        """恢复一条模型指向记录：只回滚它改过的 ini 行。"""
+        packages = recover.record_packages(res_dir, rec)
+        if not packages:
+            messagebox.showerror(
+                "资源包不存在",
+                "记录涉及的数据表在当前资源包里找不到，无法恢复。",
+                parent=self)
+            return
+        conflicts = recover.find_conflicts(
+            rec, self.history.current_records(res_dir))
+        if conflicts:
+            lines = []
+            for other, conflict_names in conflicts[:6]:
+                shown = "、".join(conflict_names[:3])
+                if len(conflict_names) > 3:
+                    shown += " 等"
+                lines.append(
+                    f"  · {other.source_label or other.source_key}：{shown}")
+            if len(conflicts) > 6:
+                lines.append("  · …")
+            messagebox.showwarning(
+                "数据行被其他记录占用",
+                "以下装备的换装记录也修改了这些数据行：\n"
+                + "\n".join(lines) +
+                "\n\n单独恢复会破坏它们的外观，已停止操作。\n"
+                "请先恢复这些记录，再恢复当前项。", parent=self)
+            return
+        if not self._require_game_closed():
+            return
+
+        labels = [recover.patch_label(patch)
+                  for patch in rec.model_patches]
+        preview = "\n".join(f"  · {label}" for label in labels[:8])
+        if len(labels) > 8:
+            preview += f"\n  · …共 {len(labels)} 个数据行"
+        sources = "、".join(pkg.name for pkg in packages)
+        if not messagebox.askyesno(
+                "恢复这一项",
+                f"将把「{rec.source_label or rec.source_key}」恢复为原始外观：\n\n"
+                f"{preview}\n\n"
+                f"数据来源：{sources}\n"
+                "只回滚这些 ini 数据行，不覆盖整个数据表；"
+                "其他装备的修改保持不变。\n"
+                "恢复前会覆盖保存 <包名>.restore_bak 安全快照，"
+                "完成后会清除这件装备的换装记录。\n\n"
+                "是否继续？",
+                parent=self):
+            return
+
+        for package in packages:
+            self._close_archive_package(package)
+        self.status.start_progress(self._cancel)
+
+        def work(progress):
+            return recover.restore_record_in_res(
+                res_dir, rec, progress=progress)
+
+        def done(result: recover.RestoreResult) -> None:
+            label = rec.source_label or rec.source_key
+            self.status.stop_progress(
+                f"已恢复「{label}」（{len(result.restored)} 个数据行）")
+            self.history.remove(res_dir, rec.source_key)
+            self._refresh_history()
+            self.history_info.configure(text=f"已恢复：{label}")
+            extra = (f"\n已保存还原前安全快照：{result.safety.name}"
+                     if result.safety is not None else "")
+            source_names = "、".join(
+                p.name for p in (result.sources or [result.source]))
+            messagebox.showinfo(
+                "恢复完成",
+                f"已把「{label}」恢复为原始外观。\n"
+                f"数据来源：{source_names}\n"
+                f"回滚 {len(result.restored)} 个数据行，其他修改保持不变。"
+                f"{extra}", parent=self)
+
+        self._task = BackgroundTask(
+            self, work, on_done=done, on_error=self._error,
+            on_progress=self.status.update_progress).start()
+
     def _restore_history_record(self) -> None:
         """把选中记录涉及的条目从原始备份恢复，其他修改保持不变。"""
+        if self._is_busy():
+            messagebox.showinfo(
+                "正在处理", "上一个操作尚未完成，请稍候。", parent=self)
+            return
         sel = self.history_tree.selection()
         if not sel:
             messagebox.showinfo("提示", "请先选择一条记录。", parent=self)
@@ -1668,6 +1753,9 @@ class SwapTab(tk.Frame):
             messagebox.showinfo("提示", "请先选择游戏 res 目录。", parent=self)
             return
         res_dir = Path(res)
+        if getattr(rec, "model_patches", None):
+            self._restore_alias_history_record(res_dir, rec)
+            return
         names = recover.entry_names(rec)
         packages: dict[Path, list[str]] = {}
         for name in names:
@@ -1772,6 +1860,10 @@ class SwapTab(tk.Frame):
 
     def _reapply_pending(self) -> None:
         """把旧基线留下的记录重新应用到当前客户端。"""
+        if self._is_busy():
+            messagebox.showinfo(
+                "正在处理", "上一个操作尚未完成，请稍候。", parent=self)
+            return
         res = self.res_var.get().strip()
         if not res:
             messagebox.showinfo("提示", "请先选择游戏 res 目录。", parent=self)
@@ -1820,7 +1912,8 @@ class SwapTab(tk.Frame):
             return
         batch = swapper.plan_batch(
             self.catalog, pairs, gender=self._gender_key(),
-            part_scope=self._part_scope(), effect_modes=modes)
+            part_scope=self._part_scope(), effect_modes=modes,
+            prefer_alias=True)
         if batch.conflicts:
             messagebox.showerror(
                 "无法重新应用", "\n\n".join(batch.conflicts[:6]), parent=self)
@@ -1845,6 +1938,8 @@ class SwapTab(tk.Frame):
                 f"{lines}\n\n是否继续？", parent=self):
             return
 
+        for package in batch.packages:
+            self._close_archive_package(package)
         backup_holder: dict[str, list[str]] = {"names": []}
         self.status.start_progress(self._cancel)
 
@@ -1869,7 +1964,8 @@ class SwapTab(tk.Frame):
                     done_records.append(rec)
                 entries.append((plan.original, plan.target, count,
                                 plan.replacements, plan.effect_patches,
-                                plan.effect_mode))
+                                plan.effect_mode, plan.model_patches,
+                                plan.mode))
                 names = {p.name for p in plan.packages}
                 for pkg, _dst, _src, _data in plan.additions:
                     names.add(Path(pkg).name)
@@ -1908,6 +2004,10 @@ class SwapTab(tk.Frame):
             self._refresh_history()
 
     def load_data(self) -> None:
+        if self._is_busy():
+            messagebox.showinfo(
+                "正在处理", "上一个操作尚未完成，请稍候。", parent=self)
+            return
         res = self.res_var.get().strip()
         if not res:
             self.choose_res()
@@ -2091,10 +2191,8 @@ class SwapTab(tk.Frame):
             return
 
         for record, _src, _dst in stale:
-            for name in recover.entry_names(record):
-                hit = find_asset_exact(catalog.res_dir, name)
-                if hit is not None:
-                    self._close_archive_package(Path(hit[0]))
+            for package in recover.record_packages(catalog.res_dir, record):
+                self._close_archive_package(package)
 
         self.status.start_progress(self._cancel)
 
@@ -2117,7 +2215,16 @@ class SwapTab(tk.Frame):
             self, work, on_done=done, on_error=self._error,
             on_progress=self.status.update_progress).start()
 
+    def _is_busy(self) -> bool:
+        """同一时间只允许一个换装/还原任务写包，避免并发事务互相覆盖。"""
+        task = getattr(self, "_task", None)
+        return task is not None and not getattr(task, "_finished", True)
+
     def apply(self) -> None:
+        if self._is_busy():
+            messagebox.showinfo(
+                "正在处理", "上一个操作尚未完成，请稍候。", parent=self)
+            return
         if not self.catalog:
             messagebox.showinfo("提示", "请先加载数据。", parent=self)
             return
@@ -2158,11 +2265,19 @@ class SwapTab(tk.Frame):
             return
         batch = swapper.plan_batch(catalog, pairs, gender=self._gender_key(),
                                    part_scope=part_scope,
-                                   effect_modes=modes)
+                                   effect_modes=modes, prefer_alias=True)
         self._merge_existing_style_patches(catalog, batch)
         if batch.conflicts:
             messagebox.showerror("无法同时修改", "\n\n".join(batch.conflicts),
                                  parent=self)
+            return
+        if stale and any(p.mode == swapper.MODE_ALIAS for p in batch.plans):
+            messagebox.showwarning(
+                "需要先恢复旧外观",
+                "模型指向记录必须先恢复为最初外观，不能直接在旧外观上覆盖，"
+                "否则原始模型字段会丢失。\n\n"
+                "请重新应用，并在提示中选择“先恢复旧记录，再应用新外观”。",
+                parent=self)
             return
         if not batch.plans:
             messagebox.showinfo("提示", "没有可执行的修改。", parent=self)
@@ -2213,6 +2328,21 @@ class SwapTab(tk.Frame):
             detail += "\n本次特效处理：\n" + "\n".join(mode_lines[:12])
             if len(mode_lines) > 12:
                 detail += f"\n  · …另有 {len(mode_lines) - 12} 项"
+        fast_plans = [p for p in batch.plans
+                      if p.mode == swapper.MODE_ALIAS]
+        if fast_plans:
+            detail += (f"\n快速模式（模型指向）：{len(fast_plans)} 项，"
+                       "只修改数据表里的模型引用，不复制模型文件。")
+        file_reasons = list(dict.fromkeys(
+            p.mode_reason for p in batch.plans
+            if p.mode == swapper.MODE_FILE and p.mode_reason))
+        if file_reasons:
+            detail += ("\n以下项按文件替换执行："
+                       + "；".join(file_reasons[:3]))
+        warnings = list(dict.fromkeys(
+            warning for p in batch.plans for warning in p.warnings))
+        if warnings:
+            detail += "\n" + "\n".join(warnings[:4])
 
         if any(p.effect_mode == swapper.EFFECT_MODE_PERSISTENT
                for p in batch.plans):
@@ -2287,6 +2417,8 @@ class SwapTab(tk.Frame):
                 parent=self):
             return
 
+        for package in batch.packages:
+            self._close_archive_package(package)
         backup_holder: dict[str, list[str]] = {"names": []}
         self.status.start_progress(self._cancel)
 
@@ -2302,7 +2434,8 @@ class SwapTab(tk.Frame):
                 f"替换完成（{len(applied)} 项 / {total} 个资源）")
             if applied:
                 entries = [(plan.original, plan.target, n, plan.replacements,
-                            plan.effect_patches, plan.effect_mode)
+                            plan.effect_patches, plan.effect_mode,
+                            plan.model_patches, plan.mode)
                            for plan, n in applied
                            if plan.original is not None and plan.target is not None]
                 entry_packages = []
@@ -2341,6 +2474,10 @@ class SwapTab(tk.Frame):
     # ------------------------------------------------------------- 还原
     def restore(self) -> None:
         """打开“恢复到最初状态”窗口：只处理 orig_bak，不再列滚动快照。"""
+        if self._is_busy():
+            messagebox.showinfo(
+                "正在处理", "上一个操作尚未完成，请稍候。", parent=self)
+            return
         res = self.res_var.get().strip()
         if not res:
             messagebox.showinfo("提示", "请先选择游戏 res 目录。", parent=self)
@@ -2606,14 +2743,9 @@ class SwapTab(tk.Frame):
             self.status.start_progress(self._cancel)
 
             def work(progress):
-                safeties: list[Path] = []
-                for index, package in enumerate(packages, 1):
-                    progress.stage(f"正在恢复：{package.name}")
-                    safety = backup_util.create_safety(package)
-                    if safety is not None:
-                        safeties.append(safety)
-                    backup_util.restore_original(package)
-                    progress(index, len(packages), package.name)
+                safeties = backup_util.restore_originals(
+                    packages, progress=progress,
+                    should_cancel=getattr(progress, "cancelled", None))
                 clear_asset_index(res_dir)
                 failed: list[str] = []
                 errors: list[str] = []

@@ -17,6 +17,7 @@ import shutil
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Callable
 
 from . import backupmeta
 
@@ -31,6 +32,8 @@ RESTORE_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("服装女", ("obj_char_g.package",)),
     ("武器", ("obj_weapon.package",)),
     ("坐骑", ("obj_other.package", "obj_npc.package")),
+    # alias 只改 share.package 里的模型字段；单独归组，避免混在“其他”里。
+    ("模型指向", ("share.package",)),
 )
 
 
@@ -209,6 +212,84 @@ def restore_original(package: Path) -> Path:
             pass
     backupmeta.record_written(package)
     return original
+
+
+def restore_originals(
+    packages: list[Path],
+    *,
+    progress: Callable[[int, int, str], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+    on_snapshot: Callable[[Path], None] | None = None,
+) -> list[Path]:
+    """把多个包一起恢复为 ``orig_bak``；全部成功或全部回滚。
+
+    先校验所有原始备份、保存所有安全快照、复制所有新包，最后统一事务提交；
+    任意一步失败都不会留下“只恢复了一部分”的状态。
+    """
+    from . import transaction
+
+    packages = [Path(package) for package in packages]
+    if not packages:
+        return []
+    missing = [package for package in packages
+               if not original_path(package).is_file()]
+    if missing:
+        listed = "\n".join(f"  · {p.name}.orig_bak" for p in missing[:6])
+        raise FileNotFoundError(f"缺少原始备份：\n{listed}")
+
+    # 安全快照 + 新包临时文件各需要一份完整大小；空间不足时在写任何
+    # 文件之前拒绝，避免恢复到一半。
+    try:
+        needed = sum(package.stat().st_size for package in packages) * 2
+    except OSError as exc:
+        raise OSError(f"无法读取资源包大小：{exc}") from exc
+    free = transaction.free_space(packages[0].parent)
+    if free and needed > free:
+        raise OSError(
+            "磁盘可用空间不足，已停止恢复。\n"
+            f"预计需要：{needed / (1024 ** 3):.2f} GB\n"
+            f"当前可用：{free / (1024 ** 3):.2f} GB")
+
+    safeties: list[Path] = []
+    for package in packages:
+        safety = create_safety(package)
+        if safety is None:
+            raise OSError(f"无法保存还原前安全快照：{package.name}")
+        safeties.append(safety)
+        if on_snapshot is not None:
+            on_snapshot(safety)
+
+    txn_items: list[tuple[Path, Path]] = []
+    temps: list[Path] = []
+    try:
+        total = len(packages)
+        for index, package in enumerate(packages, 1):
+            if should_cancel and should_cancel():
+                raise OSError("已取消")
+            if progress:
+                progress(index - 1, total, f"正在准备恢复：{package.name}")
+            tmp = transaction.new_path(package)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            shutil.copy2(original_path(package), tmp)
+            temps.append(tmp)
+            txn_items.append((package, tmp))
+            if progress:
+                progress(index, total, package.name)
+        txn = transaction.PackageTransaction(packages[0].parent, txn_items)
+        txn.commit(progress=progress, should_cancel=should_cancel)
+    except Exception:
+        for tmp in temps:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+    for package in packages:
+        backupmeta.record_written(package)
+    return safeties
 
 
 def rebase_original(package: Path) -> Path:

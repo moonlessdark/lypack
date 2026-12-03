@@ -20,8 +20,8 @@ _META_TMP = tempfile.mkdtemp(prefix="lypack_test_meta_")
 os.environ["LYPACK_CACHE_DIR"] = _CACHE_TMP
 os.environ["LYPACK_META_DIR"] = _META_TMP
 
-from ly.core import (appearance, backup, backupmeta, effectplan, recover,
-                     swapper)  # noqa: E402
+from ly.core import (aliasplan, appearance, backup, backupmeta, effectplan,
+                     iniedit, recover, swapper, transaction)  # noqa: E402
 from ly.core import catalog as catalog_mod  # noqa: E402
 from ly.core.config import Config  # noqa: E402
 from ly.core.dds import decode_dds  # noqa: E402
@@ -1886,6 +1886,149 @@ def test_changelog() -> None:
     print("changelog OK")
 
 
+def test_iniedit_patch() -> None:
+    """ini 行补丁必须保留原编码 / CRLF，并且只改目标行。"""
+    raw = "[s]\r\nA=old\r\nB=keep\r\n".encode("gb18030")
+    patches = [{"section": "s", "key": "A",
+                "original": "old", "applied": "new"}]
+    out = iniedit.apply_patches(raw, patches)
+    assert iniedit.read_value(out, "s", "A") == "new"
+    assert out.split(b"\r\n")[2] == b"B=keep", out
+    assert patches[0]["original_line"] == "A=old"
+    assert patches[0]["applied_line"] == "A=new"
+    assert iniedit.revert_patches(out, patches) == raw
+
+    bom_raw = b"\xef\xbb\xbf[s]\nA=1\n"
+    bom_patch = [{"section": "s", "key": "A",
+                  "original": "1", "applied": "2"}]
+    bom_out = iniedit.apply_patches(bom_raw, bom_patch)
+    assert bom_out == b"\xef\xbb\xbf[s]\nA=2\n"
+    assert iniedit.revert_patches(bom_out, bom_patch) == bom_raw
+
+    try:
+        iniedit.apply_patches(
+            out, [{"section": "s", "key": "A",
+                   "original": "old", "applied": "x"}])
+    except iniedit.IniPatchError:
+        pass
+    else:
+        raise AssertionError("当前值不匹配时必须拒绝写入")
+    print("iniedit patch OK")
+
+
+def test_alias_compose() -> None:
+    """alias 合成：目标缺部件保留当前，仅衣服/仅头部只改对应部件。"""
+    src = ("Hat,obj\\char\\g_f1\\g_h;Cloth,obj\\char\\g_f1\\g_c;"
+           "Pants,obj\\char\\g_f1\\g_p;Shoes,obj\\char\\g_f1\\g_s")
+    dst = ("Cloth,obj\\char\\g_f2\\g_c;Pants,obj\\char\\g_f2\\g_p;"
+           "Shoes,obj\\char\\g_f2\\g_s")
+    both = aliasplan.compose_model_data(src, dst)
+    assert both == (
+        "Hat,obj\\char\\g_f1\\g_h;Cloth,obj\\char\\g_f2\\g_c;"
+        "Pants,obj\\char\\g_f2\\g_p;Shoes,obj\\char\\g_f2\\g_s"), both
+    assert aliasplan.compose_model_data(src, dst, "body") == both
+    assert aliasplan.compose_model_data(src, dst, "head") == src
+    assert aliasplan.compose_model_data(
+        "obj\\char\\b_a\\b_a", "obj\\char\\b_b\\b_b") == "obj\\char\\b_b\\b_b"
+    print("alias compose OK")
+
+
+def test_alias_swap_and_restore() -> None:
+    """alias 只改数据表，不写模型包；按记录恢复只回滚对应行。"""
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        shutil.copytree(DEMO_RES, res)
+        clear_asset_index(res)
+        cat = catalog_mod.load_catalog(res)
+        src = cat.find_by_key("qingyishan")
+        dst = cat.find_by_key("feixue")
+        assert src is not None and dst is not None
+
+        batch = swapper.plan_batch(cat, [(src, dst)], prefer_alias=True)
+        assert not batch.conflicts, batch.conflicts
+        plan = batch.plans[0]
+        assert plan.mode == swapper.MODE_ALIAS
+        assert len(plan.model_patches) == 1
+        assert plan.model_patches[0]["path"].endswith("itemartstatic.ini")
+
+        obj_before = read_asset(res, r"res\obj\char\g_qingyi\g_qingyi.xmod")
+        applied, _log = swapper.apply_batch(cat, batch, backup=True)
+        assert applied and applied[0][1] == 1
+        ini_text = read_asset(
+            res, r"res\share\item\itemartstatic.ini").decode("gbk")
+        assert "FemaleModel=res\\obj\\char\\g_feixue\\g_feixue.xmod" in ini_text
+        assert read_asset(
+            res, r"res\obj\char\g_qingyi\g_qingyi.xmod") == obj_before
+        assert not list(res.glob("*.lypack_*"))
+        assert not (res / transaction.JOURNAL_NAME).exists()
+
+        record = SwapRecord(
+            source_key=src.key, source_label=src.label,
+            target_key=dst.key, target_label=dst.label,
+            replacements=[], model_patches=plan.model_patches,
+            mode="alias", packages=[p.name for p in plan.packages])
+        assert not recover.find_conflicts(record, [record])
+        result = recover.restore_record_in_res(res, record)
+        assert result.restored
+        ini_text = read_asset(
+            res, r"res\share\item\itemartstatic.ini").decode("gbk")
+        assert "FemaleModel=res\\obj\\char\\g_qingyi\\g_qingyi.xmod" in ini_text
+        assert not list(res.glob("*.lypack_*"))
+        assert not (res / transaction.JOURNAL_NAME).exists()
+        print("alias swap + record restore OK")
+
+
+def test_alias_history_roundtrip() -> None:
+    """alias 记录必须能持久化并通过 history 读回。"""
+    with tempfile.TemporaryDirectory() as td:
+        cfg = Config(Path(td) / "config.json")
+        hist = SwapHistory(cfg)
+        src = catalog_mod.ArtItem(key="a", name="甲")
+        dst = catalog_mod.ArtItem(key="b", name="乙")
+        patches = [{"path": r"res\share\rule\card.ini",
+                    "section": "1", "key": "MaleModelData",
+                    "original": "Weapon,a", "applied": "Weapon,b",
+                    "original_line": "MaleModelData=Weapon,a",
+                    "applied_line": "MaleModelData=Weapon,b"}]
+        hist.add_batch(
+            td,
+            [(src, dst, 1, [], [], "", patches, "alias")],
+            packages=["share.package"])
+        rec = hist.current_records(td)[0]
+        assert rec.mode == "alias"
+        assert rec.model_patches == patches
+    print("alias history roundtrip OK")
+
+
+def test_transaction_recovery() -> None:
+    """崩溃日志存在时，下次启动必须把旧包改名回来。"""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        pkg = root / "obj_char.package"
+        old = root / ("obj_char.package" + transaction.OLD_SUFFIX)
+        new = root / ("obj_char.package" + transaction.NEW_SUFFIX)
+        pkg.write_bytes(b"NEW")
+        old.write_bytes(b"OLD")
+        new.write_bytes(b"NEW")
+        import json
+        (root / transaction.JOURNAL_NAME).write_text(json.dumps({
+            "schema": 1,
+            "phase": "replacing",
+            "items": [{
+                "package": str(pkg),
+                "new": str(new),
+                "old": str(old),
+                "status": "replaced",
+            }],
+        }), encoding="utf-8")
+        messages = transaction.recover_pending(root)
+        assert messages
+        assert pkg.read_bytes() == b"OLD"
+        assert not old.exists() and not new.exists()
+        assert not (root / transaction.JOURNAL_NAME).exists()
+    print("transaction recovery OK")
+
+
 def main() -> None:
     if not DEMO_RES.exists():
         raise SystemExit("请先运行 python tools/make_demo.py")
@@ -1928,6 +2071,11 @@ def main() -> None:
     test_waist_effect_swap()
     test_identity_whitelist()
     test_identity_grouping()
+    test_iniedit_patch()
+    test_alias_compose()
+    test_alias_swap_and_restore()
+    test_alias_history_roundtrip()
+    test_transaction_recovery()
     test_cache_cleanup()
     test_validate_res_dir()
     test_gameproc()

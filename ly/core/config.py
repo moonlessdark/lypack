@@ -51,13 +51,20 @@ class Config:
             pass
 
     def save(self) -> None:
+        # 先写临时文件再原子替换，避免游戏资源包写入成功后配置被截断。
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
         try:
-            self.path.write_text(
+            tmp.write_text(
                 json.dumps(self.data, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
+            os.replace(tmp, self.path)
         except OSError:
-            pass
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def get(self, key: str, default: Any = None) -> Any:
         return self.data.get(key, default)

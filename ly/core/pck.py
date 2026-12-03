@@ -651,6 +651,8 @@ def rewrite_package(
     stage: Callable[[str], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     before_replace: Callable[[], None] | None = None,
+    dest: str | os.PathLike | None = None,
+    replace: bool = True,
 ) -> int:
     """只替换 / 新增 / 删除指定条目，其余条目的压缩流原样搬运。
 
@@ -659,9 +661,12 @@ def rewrite_package(
     ``read_raw()`` 得到的 zlib 流，CPU 开销只与被替换的文件数量有关。
 
     - ``additions``：武器 `.xmod` 内部引用、但目标目录不存在的贴图，按源文件名追加；
-    - ``remove_names``：按记录恢复时，把当年追加的条目删掉。
+    - ``remove_names``：按记录恢复时，把当年追加的条目删掉；
+    - ``dest`` / ``replace``：事务写入时把新包写到指定临时文件，
+      由 :class:`ly.core.transaction.PackageTransaction` 统一提交。
     """
-    dest = pkg.path
+    target = Path(dest) if dest is not None else pkg.path
+    target.parent.mkdir(parents=True, exist_ok=True)
     version = pkg.version
     header_len = 4 + version
     additions = list(additions or [])
@@ -675,7 +680,8 @@ def rewrite_package(
     data_start += sum(ENTRY_OVERHEAD + len(raw) for _entry, raw in addition_rows)
     total = len(kept) + len(addition_rows)
 
-    tmp = dest.with_name(dest.name + ".tmp")
+    tmp = target.with_name(target.name + ".tmp") if replace else target
+    ok = False
     try:
         headers = []
         offset = data_start
@@ -743,15 +749,18 @@ def rewrite_package(
                 fh.write(raw_name)
                 fh.write(b"\x00")
 
-        if before_replace:
-            before_replace()
-        os.replace(tmp, dest)
-        return dest.stat().st_size
+        if replace:
+            if before_replace:
+                before_replace()
+            os.replace(tmp, target)
+        ok = True
+        return target.stat().st_size
     finally:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if not ok or replace:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 # --------------------------------------------------------------------------- #
