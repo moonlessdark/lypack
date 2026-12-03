@@ -600,6 +600,37 @@ def test_overlay_additions_and_restore() -> None:
         print("overlay additions restore OK")
 
 
+def test_overlay_packages_ini_safety() -> None:
+    """packages.ini 只动自己的节，外部新增的包和注释要保留。"""
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        ini = res.parent / "bin64" / "packages.ini"
+        ini.parent.mkdir(parents=True)
+        ini.write_text("[obj_char]\nFile=res\\obj_char.package\n",
+                       encoding="utf-8")
+        overlay.write_entries(
+            res, {"res\\obj\\char\\x.dds": ("res\\obj\\char\\x.dds", b"X")})
+        text = ini.read_text(encoding="utf-8")
+        assert text.index("[lypack_override]") < text.index("[obj_char]")
+        assert (ini.parent / ("packages.ini" + overlay.BACKUP_SUFFIX)).is_file()
+
+        # 模拟启动器 / 玩家在覆盖层启用后又加了一个新包
+        ini.write_text(text + "\n[extra]\nFile=res\\extra.package\n",
+                       encoding="utf-8")
+        overlay.reconcile(res)
+        text = ini.read_text(encoding="utf-8")
+        assert text.index("[lypack_override]") < text.index("[obj_char]")
+        assert "[extra]" in text and "extra.package" in text
+
+        overlay.remove_all(res)
+        text = ini.read_text(encoding="utf-8")
+        assert "[lypack_override]" not in text
+        assert "[extra]" in text and "extra.package" in text
+        assert not overlay.overlay_path(res).exists()
+        print("overlay packages.ini safety OK")
+
+
 def test_restore_in_res() -> None:
     """按记录恢复要能自己判断条目位于哪个包，不写死 obj_char.package。"""
     with tempfile.TemporaryDirectory() as td:
@@ -2292,6 +2323,7 @@ def main() -> None:
     test_xmod_texture_names_preserved()
     test_xmod_additions_and_restore()
     test_overlay_additions_and_restore()
+    test_overlay_packages_ini_safety()
     test_restore_in_res()
     test_style_effect_restore()
     test_style_conflict_scope()
