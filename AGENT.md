@@ -285,6 +285,8 @@ python -m PyInstaller --noconfirm --clean LYPackTool.spec
       `packages.ini` 自动备份并原子写入；按记录恢复只删覆盖条目。
       资源索引按 `packages.ini` 顺序建立，预览与游戏实际加载一致。
       应用/加载/恢复增加全屏加载遮罩，大包读取期间窗口保持响应。
+      真实客户端硬链接副本实测：886→136 生成约 2.1MB / 10 个文件的覆盖包，
+      原始 obj_char_g.package 未变；撤销后 packages.ini 字节级还原。
 - [x] alias 模型指向快速模式（2026-12-03，旧版保留，用于恢复历史记录）：身份装 / 风物志武器 / 坐骑 /
       饰品在满足同类型、同性别、同部件结构时，只改 `share.package` 的
       `itemartstatic.ini` / `card.ini` 模型引用。alias 记录保存原始行与恢复行，
