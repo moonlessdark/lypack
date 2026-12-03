@@ -2119,7 +2119,16 @@ class SwapTab(tk.Frame):
         self.show_loading("正在读取装备数据，请稍候…")
 
         def work(progress):
-            return swapper.load_catalog(res_dir, progress=progress)
+            cat = swapper.load_catalog(res_dir, progress=progress)
+            # 外观风格发现要读 actioneffect.xml / wuji.ini / tool_item.ini 等，
+            # 第一次约 3~4 秒；放到加载阶段的后台线程预热，避免点击“确认修改”
+            # 时在 UI 线程卡住。解析失败不影响装备数据加载。
+            try:
+                progress.stage("正在预解析外观特效…")
+                appearance.styles_for_res(res_dir)
+            except Exception:  # noqa: BLE001 - 仅预热，失败时换装时再重试
+                pass
+            return cat
 
         def done(cat: Catalog):
             self.hide_loading()
