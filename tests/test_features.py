@@ -626,6 +626,7 @@ def test_overlay_packages_ini_safety() -> None:
         overlay.remove_all(res)
         text = ini.read_text(encoding="utf-8")
         assert "[lypack_override]" not in text
+        assert "LYPackTool override" not in text
         assert "[extra]" in text and "extra.package" in text
         assert not overlay.overlay_path(res).exists()
         print("overlay packages.ini safety OK")

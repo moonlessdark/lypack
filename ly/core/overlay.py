@@ -36,6 +36,7 @@ BACKUP_SUFFIX = ".lypack_bak"
 _SECTION_RE = re.compile(rb"^[ \t]*\[" + SECTION_NAME.encode("ascii") + rb"\][ \t]*\r?\n?",
                          re.IGNORECASE | re.MULTILINE)
 _HEADER_RE = re.compile(rb"^[ \t]*\[[^\]]+\]", re.MULTILINE)
+_COMMENT = b"; LYPackTool override package. Do not remove."
 
 
 class OverlayError(Exception):
@@ -105,18 +106,21 @@ def _line_ending(data: bytes) -> bytes:
 
 def _section_block(nl: bytes) -> bytes:
     # packages.ini 可能是 ANSI/UTF-8，注释只用 ASCII，避免破坏原文件编码。
-    return (b"; LYPackTool override package. Do not remove."
-            + nl
+    return (_COMMENT + nl
             + b"[" + SECTION_NAME.encode("ascii") + b"]" + nl
             + b"File=" + SECTION_FILE.encode("ascii") + nl)
 
 
 def _strip_section(data: bytes) -> bytes:
-    """删除本工具的节（从节头到下一个节头之前）。"""
+    """删除本工具的节（含前面的说明注释，直到下一个节头之前）。"""
     match = _SECTION_RE.search(data)
     if match is None:
         return data
     start = match.start()
+    # 注释是本工具块的一部分；只删节会留下越来越长的孤儿注释。
+    prefix = data[:start].splitlines(keepends=True)
+    if prefix and prefix[-1].strip() == _COMMENT:
+        start -= len(prefix[-1])
     following = _HEADER_RE.search(data, match.end())
     end = following.start() if following is not None else len(data)
     return data[:start] + data[end:]
