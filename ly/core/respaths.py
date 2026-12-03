@@ -27,6 +27,7 @@ from .cache import (
     read_object,
     write_object,
 )
+from . import overlay
 from .pck import PckPackage
 
 _MODEL_EXTENSIONS = (".xmod",)
@@ -80,9 +81,30 @@ def _dir_signature(res_dir: Path):
         for path in res_dir.glob("*.package"):
             stat = path.stat()
             rows.append((path.name, stat.st_size, stat.st_mtime_ns))
+        # packages.ini 决定同名条目的优先级；顺序变化后必须重建索引。
+        for ini in (res_dir.parent / "bin64" / "packages.ini",
+                    res_dir.parent / "bin" / "packages.ini"):
+            if ini.is_file():
+                stat = ini.stat()
+                rows.append((f"<{ini.parent.name}>/{ini.name}",
+                             stat.st_size, stat.st_mtime_ns))
     except OSError:
         return ()
     return tuple(sorted(rows))
+
+
+def _package_paths(res_dir: Path) -> list[Path]:
+    """按 packages.ini 的加载顺序返回资源包（先加载的包优先）。"""
+    try:
+        ordered = overlay.package_order(res_dir)
+    except OSError:
+        ordered = []
+    if ordered:
+        return ordered
+    try:
+        return sorted(res_dir.glob("*.package"), key=lambda p: p.name.lower())
+    except OSError:
+        return []
 
 
 def _package_stat(pkg_path: Path) -> tuple[int, int] | None:
@@ -192,7 +214,7 @@ class PackageIndex:
                 return
             names: dict[str, tuple[str, int, int, int]] = {}
             stems: dict[str, list[str]] = {}
-            for pkg_path in self.res_dir.glob("*.package"):
+            for pkg_path in _package_paths(self.res_dir):
                 stat = _package_stat(pkg_path)
                 if stat is None:
                     continue

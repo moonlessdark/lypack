@@ -43,7 +43,7 @@ from .catalog import (
     parse_key_values,
     read_asset_bytes,
 )
-from . import aliasplan, appearance, backupmeta, iniedit, transaction
+from . import aliasplan, appearance, backupmeta, iniedit, overlay, transaction
 from .backup import ensure_original, original_path
 from .effectplan import (
     ACTION_EFFECT_PATH,
@@ -70,6 +70,8 @@ EFFECT_MODE_STYLE = "style"
 
 MODE_FILE = "file"
 MODE_ALIAS = "alias"
+MODE_OVERLAY = overlay.MODE
+DEFAULT_WRITE_MODE = MODE_OVERLAY
 
 
 class SwapError(Exception):
@@ -727,7 +729,135 @@ def _check_disk_space(res: Path,
             "请清理磁盘或分批应用。")
 
 
-def apply_batch(
+def _apply_batch_overlay(
+    catalog: Catalog,
+    batch: BatchPlan,
+    *,
+    progress: Callable[[int, int, str], None] | None = None,
+) -> tuple[list[tuple[SwapPlan, int]], list[str]]:
+    """把整批修改写入优先加载覆盖包，原始资源包保持不动。"""
+    res = Path(catalog.res_dir)
+    log: list[str] = []
+    if not batch.plans:
+        return [], log
+    if batch.conflicts:
+        raise SwapError("\n".join(batch.conflicts))
+
+    # 兼容旧版本留下的事务日志；覆盖层本身不走“整包替换”事务。
+    try:
+        recovered = transaction.recover_pending(res)
+    except transaction.TransactionError as exc:
+        raise SwapError(str(exc)) from exc
+    if recovered:
+        log.extend(recovered)
+    orphans = transaction.cleanup_orphan_temps(res)
+    if orphans:
+        log.append(f"已清理 {orphans} 个上次残留的临时包。")
+
+    try:
+        entries = overlay.read_entries(res)
+    except overlay.OverlayError as exc:
+        raise SwapError(str(exc)) from exc
+    existing_keys = set(entries)
+    counts = [0] * len(batch.plans)
+
+    def source_bytes(name: str) -> bytes | None:
+        key = norm_rel(name)
+        if key in entries:
+            return entries[key][1]
+        return read_asset(res, name)
+
+    for index, plan in enumerate(batch.plans):
+        add_keys = {norm_rel(dst) for _pkg, dst, _src, _data in plan.additions}
+        for dst_name, src_name in plan.replacements:
+            key = norm_rel(dst_name)
+            if key in add_keys:
+                continue
+            if key in existing_keys:
+                raise SwapError(
+                    f"「{plan.original.label if plan.original else '?'}」"
+                    f"的目标文件已在覆盖层中：{dst_name}\n"
+                    "请先在“替换记录”里恢复占用该文件的旧记录，再应用新外观。")
+            if find_asset_exact(res, dst_name) is None:
+                raise SwapError(
+                    f"「{plan.original.label if plan.original else '?'}」"
+                    f"的目标条目不存在：{dst_name}")
+            payload = plan.payloads.get(key)
+            if payload is None:
+                payload = source_bytes(src_name)
+            if payload is None:
+                raise SwapError(f"来源条目不存在：{src_name}")
+            entries[key] = (dst_name, payload)
+            counts[index] += 1
+
+        for _pkg, dst_name, _src_name, data in plan.additions:
+            key = norm_rel(dst_name)
+            if key in existing_keys:
+                raise SwapError(
+                    f"「{plan.original.label if plan.original else '?'}」"
+                    f"需要追加的文件已在覆盖层中：{dst_name}\n"
+                    "请先恢复占用该文件的旧记录。")
+            if key not in entries:
+                entries[key] = (dst_name, data)
+                counts[index] += 1
+
+        if plan.mode == MODE_ALIAS:
+            by_path: dict[str, list[dict]] = {}
+            for patch in plan.model_patches:
+                path = str(patch.get("path", ""))
+                if not path:
+                    raise SwapError("模型指向记录缺少数据表路径。")
+                by_path.setdefault(norm_rel(path), []).append(patch)
+            for path_key, patches in by_path.items():
+                if path_key in existing_keys:
+                    raise SwapError(
+                        f"数据表已在覆盖层中：{patches[0].get('path')}\n"
+                        "请先恢复占用该数据表的旧记录。")
+                current = source_bytes(str(patches[0].get("path", "")))
+                if current is None:
+                    raise SwapError(f"数据表不存在：{patches[0].get('path')}")
+                try:
+                    new_data = iniedit.apply_patches(current, patches)
+                except iniedit.IniPatchError as exc:
+                    raise SwapError(str(exc)) from exc
+                entries[path_key] = (str(patches[0].get("path", "")), new_data)
+                counts[index] += len(patches)
+
+    applied = [(plan, counts[i]) for i, plan in enumerate(batch.plans)
+               if counts[i] > 0]
+    if not applied:
+        return [], log
+
+    needed = sum(len(data) for _name, data in entries.values())
+    needed = int(needed * 1.3) + 8 * 1024 * 1024
+    free = transaction.free_space(res)
+    if free and needed > free:
+        raise SwapError(
+            "磁盘可用空间不足，已停止写入覆盖层。\n"
+            f"预计需要：{needed / (1024 ** 3):.2f} GB\n"
+            f"当前可用：{free / (1024 ** 3):.2f} GB")
+
+    cancelled = getattr(progress, "cancelled", None)
+    if cancelled is not None and cancelled():
+        raise SwapError("已取消")
+    try:
+        overlay.write_entries(
+            res, entries, progress=progress,
+            should_cancel=getattr(progress, "cancelled", None))
+    except overlay.OverlayError as exc:
+        raise SwapError(str(exc)) from exc
+
+    clear_asset_index(res)
+    for plan, _count in applied:
+        plan.mode = MODE_OVERLAY
+    total = sum(count for _plan, count in applied)
+    log.append(
+        f"完成：优先加载覆盖层写入 {total} 个资源"
+        f"（{len(applied)} 项，原始资源包未修改）。")
+    return applied, log
+
+
+def _apply_batch_file(
     catalog: Catalog,
     batch: BatchPlan,
     *,
@@ -936,6 +1066,30 @@ def apply_batch(
     return applied, log
 
 
+def apply_batch(
+    catalog: Catalog,
+    batch: BatchPlan,
+    *,
+    progress: Callable[[int, int, str], None] | None = None,
+    backup: bool = True,
+    backup_keep: int = 5,
+    on_backup: Callable[[Path], None] | None = None,
+    write_mode: str = DEFAULT_WRITE_MODE,
+) -> tuple[list[tuple[SwapPlan, int]], list[str]]:
+    """执行一批修改。
+
+    ``write_mode="overlay"``（默认）写入优先加载覆盖包，原始资源包不动；
+    ``write_mode="file"`` 保留旧版整包替换行为，只用于兼容历史记录与测试。
+    """
+    if write_mode == MODE_OVERLAY:
+        return _apply_batch_overlay(catalog, batch, progress=progress)
+    if write_mode != MODE_FILE:
+        raise SwapError(f"未知的写入模式：{write_mode}")
+    return _apply_batch_file(
+        catalog, batch, progress=progress, backup=backup,
+        backup_keep=backup_keep, on_backup=on_backup)
+
+
 def apply_swap(
     catalog: Catalog,
     plan: SwapPlan,
@@ -944,6 +1098,7 @@ def apply_swap(
     backup: bool = True,
     backup_keep: int = 5,
     on_backup: Callable[[Path], None] | None = None,
+    write_mode: str = DEFAULT_WRITE_MODE,
 ) -> tuple[int, list[str]]:
     """执行单组替换（内部复用批量流程），返回 (替换数量, 日志)。"""
     applied, log = apply_batch(
@@ -953,6 +1108,7 @@ def apply_swap(
         backup=backup,
         backup_keep=backup_keep,
         on_backup=on_backup,
+        write_mode=write_mode,
     )
     replaced = applied[0][1] if applied else 0
     return replaced, log

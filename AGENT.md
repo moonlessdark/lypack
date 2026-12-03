@@ -1,6 +1,6 @@
 # AGENT.md — 九阴资源包工具（Python 重构版）
 
-> 给后续接手的 AI / 开发者的工作说明。最后更新：2026-12-03。
+> 给后续接手的 AI / 开发者的工作说明。最后更新：2026-12-04。
 > 代码主体在 `lypack/`，本文件位于工作区根目录。
 
 ---
@@ -38,7 +38,8 @@ SoftWareReBuild/
    │  │  ├─ respaths.py         # res 包内路径索引、模型路径解析、文本解码
    │  │  ├─ catalog.py          # 装备 / 风物志数据提取与目录构建
    │  │  ├─ modelplan.py        # 单个模型部件的文件角色映射（xmod/dds/mtl）
-   │  │  ├─ aliasplan.py        # 模型指向（alias）规划与部件合成
+   │  │  ├─ aliasplan.py        # 模型指向（alias）规划与部件合成（旧记录恢复用）
+   │  │  ├─ overlay.py          # 优先加载覆盖包 + packages.ini 管理
    │  │  ├─ iniedit.py          # ini 行级补丁（保留编码 / 换行）
    │  │  ├─ transaction.py      # 多资源包事务提交 / 崩溃恢复
    │  │  ├─ swapper.py          # 换装配对、冲突检查、按包批量写回
@@ -57,7 +58,7 @@ SoftWareReBuild/
    │     ├─ archive_tab.py      # 资源包管理页
    │     ├─ swap_tab.py         # 一键换装页
    │     ├─ theme.py            # ttkbootstrap / clam 回退主题（含 DPI 换算）
-   │     └─ widgets.py          # 卡片 / 预览 / 状态栏
+   │     └─ widgets.py          # 卡片 / 预览 / 状态栏 / 全屏加载遮罩
    ├─ tools/make_demo.py        # 生成演示包与演示 res
    ├─ tools/make_changelog.py   # 根据 ly/changelog.py 生成根目录 CHANGELOG.md
    ├─ tests/test_pck.py         # 格式读写闭环
@@ -127,10 +128,18 @@ python -m PyInstaller --noconfirm --clean LYPackTool.spec
     修改，禁止直接还原，必须先“重建原始基线”。
 17. **重建基线会删除旧 `orig_bak`**，把当前包作为新基线，并把涉及该包的换装记录
     标记为 `pending`（待重新应用）；不要直接删除这些记录。
-18. **多资源包写入必须走 `ly/core/transaction.py`**：先预检、生成
+18. **新版换装默认写优先加载覆盖层**：`res\lypack_override.package` 放在
+    `packages.ini` 最前面；客户端同名条目先加载者优先（`bin/fxpackage.dll`
+    的 `PackFileSys::LoadConfig` 实测会跳过后面包的同名文件）。不要退回
+    修改 2~3GB 原始包。覆盖层读写必须走 `ly/core/overlay.py`：先写临时
+    文件、重新打开校验内容和条目数、再原子替换；`packages.ini` 首次修改
+    前保存 `packages.ini.lypack_bak`，同样原子写入。按记录恢复只删除该记录
+    涉及的覆盖条目，删除最后一条时移除 ini 节并删除覆盖包。
+    覆盖层不能叠加在旧版文件替换记录上，必须先恢复旧记录。
+19. **多资源包写入必须走 `ly/core/transaction.py`**：先预检、生成
     `<包名>.lypack_new`，再统一改名提交；失败/取消自动回滚，崩溃后下次启动按
     `.lypack_txn.json` 恢复。不要退回“逐个包直接覆盖”的写法。
-19. **alias（模型指向）只改数据表，不复制模型文件**；只允许同类型、同性别、
+20. **alias（模型指向）只改数据表，不复制模型文件**（旧记录兼容）；只允许同类型、同性别、
     同部件结构。alias 与文件替换按单件物品互斥，已有记录必须先恢复。
     模型字段来源记录在 `ArtItem.model_refs`，恢复只回滚 `model_patches` 里的
     `section/key`，禁止整文件覆盖。风物志服装例外：实测只改客户端 `card.ini`
@@ -139,12 +148,12 @@ python -m PyInstaller --noconfirm --clean LYPackTool.spec
     对比当前表值，发现过期目录时拒绝操作，禁止按旧路径写模型文件。
     xmod 内部引用的贴图必须按源文件名补进目标目录，不能改名成目标目录的
     旧贴图名，否则新 xmod 找不到贴图会显示全白。
-20. **写盘前必须严格预检**：目标条目/来源条目缺失、磁盘空间不足时整批拒绝，
+21. **写盘前必须严格预检**：目标条目/来源条目缺失、磁盘空间不足时整批拒绝，
     不允许“跳过缺失项继续写”；写包前关闭资源包页已打开的同名包。
 
 ---
 
-## 5. 当前已完成状态（2026-12-01）
+## 5. 当前已完成状态（2026-12-04）
 
 - [x] PCK0 解包 / 打包 / 编辑 / 预览；`.BAK` / `配置.LYS` 工作流。
 - [x] 一键换装：读取 ini 数据、单件/批量替换、备份、还原、替换记录。
@@ -267,7 +276,16 @@ python -m PyInstaller --noconfirm --clean LYPackTool.spec
       不再为单个图标 / 贴图重新解析整包；DDS（DXT1/3/5）预览优先走 Pillow。
       页头“清理缓存”删除 `cache` 目录与旧版 `%TEMP%\lypack_preview`，
       不影响配置和备份。
-- [x] alias 模型指向快速模式（2026-12-03）：身份装 / 风物志武器 / 坐骑 /
+- [x] 优先加载覆盖层（2026-12-04，分支 `override`）：换装文件不再写入
+      `obj_char_b/g`、`obj_weapon` 等大包，而是统一写入
+      `res\lypack_override.package`，并把 `[lypack_override]` 放到
+      `packages.ini` 最前面。客户端同名条目先加载者优先（实测
+      `bin/fxpackage.dll` 的 `PackFileSys::LoadConfig` 会跳过后面包）。
+      覆盖包支持 xmod / dds / ini / xml；写入前临时文件 + 内容校验，
+      `packages.ini` 自动备份并原子写入；按记录恢复只删覆盖条目。
+      资源索引按 `packages.ini` 顺序建立，预览与游戏实际加载一致。
+      应用/加载/恢复增加全屏加载遮罩，大包读取期间窗口保持响应。
+- [x] alias 模型指向快速模式（2026-12-03，旧版保留，用于恢复历史记录）：身份装 / 风物志武器 / 坐骑 /
       饰品在满足同类型、同性别、同部件结构时，只改 `share.package` 的
       `itemartstatic.ini` / `card.ini` 模型引用。alias 记录保存原始行与恢复行，
       “恢复这一项”只回滚对应 `section/key`，不覆盖整个 ini。

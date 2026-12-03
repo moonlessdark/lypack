@@ -15,7 +15,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from ..core import appearance
 from ..core import backup as backup_util
-from ..core import backupmeta, gameproc, recover, swapper
+from ..core import backupmeta, gameproc, overlay, recover, swapper
 from ..core.catalog import (
     ACCESSORY_PARTS,
     CATEGORY_ACCESSORY,
@@ -37,6 +37,7 @@ from .theme import Theme
 from .widgets import (
     AsyncPreview,
     Card,
+    LoadingOverlay,
     RoundButton,
     StatusBar,
     ToolTip,
@@ -458,6 +459,7 @@ class SwapTab(tk.Frame):
         self.status = status
         self.config = config
         self.app = app
+        self.loading = LoadingOverlay(self.winfo_toplevel(), theme)
         self.catalog: Catalog | None = None
         self.history = SwapHistory(config)
         self.gender_var = tk.StringVar(
@@ -1733,6 +1735,68 @@ class SwapTab(tk.Frame):
             self, work, on_done=done, on_error=self._error,
             on_progress=self.status.update_progress).start()
 
+    def _restore_overlay_history_record(self, res_dir: Path,
+                                        rec: SwapRecord) -> None:
+        """恢复一条覆盖层记录：只删除覆盖包里的条目，原始包不动。"""
+        names = recover.entry_names(rec)
+        if not names:
+            messagebox.showerror(
+                "没有可恢复的文件",
+                "这条记录没有覆盖层条目，无法按记录恢复。",
+                parent=self)
+            return
+        if not self._require_game_closed():
+            return
+
+        preview = "\n".join(f"  · {name}" for name in names[:8])
+        if len(names) > 8:
+            preview += f"\n  · …共 {len(names)} 个文件"
+        if not messagebox.askyesno(
+                "恢复这一项",
+                f"将把「{rec.source_label or rec.source_key}」恢复为原始外观：\n\n"
+                f"{preview}\n\n"
+                "只从优先加载覆盖层删除这些文件，原始资源包不会被修改；"
+                "其他装备的覆盖层修改保持不变。\n"
+                "删除前会保存覆盖层安全快照。\n\n"
+                "是否继续？",
+                parent=self):
+            return
+
+        keep_records = [other for other in self.history.current_records(res_dir)
+                        if other.source_key != rec.source_key]
+        self._close_archive_package(overlay.overlay_path(res_dir))
+        self.status.start_progress(self._cancel)
+        self.show_loading("正在恢复覆盖层…")
+
+        def work(progress):
+            return recover.restore_record_in_res(
+                res_dir, rec, progress=progress, keep_records=keep_records)
+
+        def done(result: recover.RestoreResult) -> None:
+            self.hide_loading()
+            label = rec.source_label or rec.source_key
+            self.status.stop_progress(
+                f"已恢复「{label}」（删除 {len(result.restored)} 个覆盖文件）")
+            self.history.remove(res_dir, rec.source_key)
+            self._refresh_history()
+            self.history_info.configure(text=f"已恢复：{label}")
+            extra = (f"\n安全快照：{result.safety.name}"
+                     if result.safety is not None else "")
+            messagebox.showinfo(
+                "恢复完成",
+                f"已把「{label}」恢复为原始外观。\n"
+                f"从覆盖层删除 {len(result.restored)} 个文件；"
+                f"原始资源包未修改。{extra}",
+                parent=self)
+
+        def error(exc: Exception, trace: str) -> None:
+            self.hide_loading()
+            self._error(exc, trace)
+
+        self._task = BackgroundTask(
+            self, work, on_done=done, on_error=error,
+            on_progress=self.status.update_progress).start()
+
     def _restore_history_record(self) -> None:
         """把选中记录涉及的条目从原始备份恢复，其他修改保持不变。"""
         if self._is_busy():
@@ -1758,6 +1822,9 @@ class SwapTab(tk.Frame):
             messagebox.showinfo("提示", "请先选择游戏 res 目录。", parent=self)
             return
         res_dir = Path(res)
+        if getattr(rec, "mode", "") == overlay.MODE:
+            self._restore_overlay_history_record(res_dir, rec)
+            return
         if getattr(rec, "model_patches", None):
             self._restore_alias_history_record(res_dir, rec)
             return
@@ -1918,7 +1985,7 @@ class SwapTab(tk.Frame):
         batch = swapper.plan_batch(
             self.catalog, pairs, gender=self._gender_key(),
             part_scope=self._part_scope(), effect_modes=modes,
-            prefer_alias=True)
+            prefer_alias=False)
         if batch.conflicts:
             messagebox.showerror(
                 "无法重新应用", "\n\n".join(batch.conflicts[:6]), parent=self)
@@ -1945,8 +2012,10 @@ class SwapTab(tk.Frame):
 
         for package in batch.packages:
             self._close_archive_package(package)
+        self._close_archive_package(overlay.overlay_path(self.catalog.res_dir))
         backup_holder: dict[str, list[str]] = {"names": []}
         self.status.start_progress(self._cancel)
+        self.show_loading("正在重新应用覆盖层…")
 
         def work(progress):
             return swapper.apply_batch(
@@ -1954,6 +2023,7 @@ class SwapTab(tk.Frame):
                 on_backup=lambda p: backup_holder["names"].append(p.name))
 
         def done(result) -> None:
+            self.hide_loading()
             applied, log = result
             if not applied:
                 self.status.stop_progress("没有可应用的记录")
@@ -2034,13 +2104,25 @@ class SwapTab(tk.Frame):
             messagebox.showwarning(
                 "资源目录提示",
                 "\n".join(f"  · {w}" for w in warnings), parent=self)
+        # 上次若在“写覆盖包”和“改 packages.ini”之间异常退出，加载时自愈。
+        if not gameproc.find_game_processes(res_dir.parent):
+            try:
+                overlay.reconcile(res_dir)
+            except overlay.OverlayError as exc:
+                messagebox.showwarning(
+                    "优先加载项未启用",
+                    f"覆盖包与 packages.ini 状态不一致，且无法修复：\n{exc}\n\n"
+                    "游戏可能不会读取新的外观。请关闭游戏后重试。",
+                    parent=self)
         self.status.start_progress(self._cancel)
         self.action_info.configure(text="正在读取装备数据…")
+        self.show_loading("正在读取装备数据，请稍候…")
 
         def work(progress):
             return swapper.load_catalog(res_dir, progress=progress)
 
         def done(cat: Catalog):
+            self.hide_loading()
             self.status.stop_progress("装备数据已加载")
             self.catalog = cat
             # 旧目录的 ArtItem 可能已经失效，重新加载后清空清单
@@ -2169,10 +2251,9 @@ class SwapTab(tk.Frame):
         return messagebox.askyesnocancel(
             "检测到已有替换",
             "以下装备已经替换过：\n" + "\n".join(lines) +
-            "\n\n为了确保新替换的数据完整，建议先恢复原外观，"
-            "再替换为新外观。\n\n"
-            "是：先恢复旧记录，再应用新外观（推荐；会多写一次资源包）\n"
-            "否：直接在旧外观上覆盖（可能残留旧外观追加的文件 / 特效）\n"
+            "\n\n优先加载覆盖层要求从干净基线开始，不能叠加在旧文件替换上。\n\n"
+            "是：先恢复旧记录，再应用新外观（推荐）\n"
+            "否：停止操作\n"
             "取消：停止操作",
             parent=self, icon="warning")
 
@@ -2200,6 +2281,7 @@ class SwapTab(tk.Frame):
                 self._close_archive_package(package)
 
         self.status.start_progress(self._cancel)
+        self.show_loading("正在恢复旧外观…")
 
         def work(progress):
             return [
@@ -2209,6 +2291,7 @@ class SwapTab(tk.Frame):
             ]
 
         def done(results) -> None:
+            self.hide_loading()
             self.status.stop_progress(f"已恢复 {len(results)} 项旧外观")
             for record, _src, _dst in stale:
                 self.history.remove(catalog.res_dir, record.source_key)
@@ -2224,6 +2307,18 @@ class SwapTab(tk.Frame):
         """同一时间只允许一个换装/还原任务写包，避免并发事务互相覆盖。"""
         task = getattr(self, "_task", None)
         return task is not None and not getattr(task, "_finished", True)
+
+    def show_loading(self, text: str = "正在处理…") -> None:
+        try:
+            self.loading.show(text)
+        except tk.TclError:
+            pass
+
+    def hide_loading(self) -> None:
+        try:
+            self.loading.hide()
+        except tk.TclError:
+            pass
 
     def apply(self) -> None:
         if self._is_busy():
@@ -2263,20 +2358,16 @@ class SwapTab(tk.Frame):
             if decision:
                 self._restore_then_apply(stale, catalog)
                 return
-            alias_stale = [record for record, _src, _dst in stale
-                           if getattr(record, "model_patches", None)]
-            if alias_stale:
-                labels = "、".join(
-                    record.source_label or record.source_key
-                    for record in alias_stale[:5])
-                messagebox.showwarning(
-                    "需要先恢复旧外观",
-                    f"以下装备已有模型指向记录：\n  · {labels}\n\n"
-                    "模型指向记录必须先恢复为最初外观，不能直接覆盖；"
-                    "否则原始模型字段和旧换装记录会一起丢失。\n\n"
-                    "请重新应用，并在提示中选择“先恢复旧记录，再应用新外观”。",
-                    parent=self)
-                return
+            labels = "、".join(record.source_label or record.source_key
+                             for record, _src, _dst in stale[:5])
+            messagebox.showwarning(
+                "需要先恢复旧外观",
+                f"以下装备已有换装记录：\n  · {labels}\n\n"
+                "优先加载覆盖层不能叠加在旧文件替换上；否则恢复新外观时，"
+                "会回到旧外观而不是游戏原始外观。\n\n"
+                "请重新应用，并选择“先恢复旧记录，再应用新外观”。",
+                parent=self)
+            return
 
         part_scope = self._part_scope()
         modes = self._choose_effect_modes(pairs)
@@ -2284,7 +2375,7 @@ class SwapTab(tk.Frame):
             return
         batch = swapper.plan_batch(catalog, pairs, gender=self._gender_key(),
                                    part_scope=part_scope,
-                                   effect_modes=modes, prefer_alias=True)
+                                   effect_modes=modes, prefer_alias=False)
         self._merge_existing_style_patches(catalog, batch)
         if batch.conflicts:
             messagebox.showerror("无法同时修改", "\n\n".join(batch.conflicts),
@@ -2331,12 +2422,9 @@ class SwapTab(tk.Frame):
         if len(batch.plans) > 12:
             lines += f"\n  … 共 {len(batch.plans)} 项"
         package_names = "、".join(p.name for p in batch.packages) or OBJ_PACKAGE
-        if len(batch.plans) > 1:
-            detail = (f"将一次性写入 {package_names}，"
-                      f"整批每个包只写一次（共 {len(batch.plans)} 项；"
-                      "首次修改的包会生成 orig_bak）。")
-        else:
-            detail = f"这会修改 {package_names}（首次修改时生成 orig_bak）。"
+        detail = (f"将把修改写入优先加载覆盖包 {overlay.PACKAGE_NAME}，"
+                  f"原始资源包（{package_names}）不会被修改。"
+                  f"共 {len(batch.plans)} 项，写入量通常只有几 MB。")
         has_card_cloth = any(
             src.subcategory == "风物志·服装" and dst.subcategory == "风物志·服装"
             for src, dst in pairs)
@@ -2454,8 +2542,10 @@ class SwapTab(tk.Frame):
 
         for package in batch.packages:
             self._close_archive_package(package)
+        self._close_archive_package(overlay.overlay_path(catalog.res_dir))
         backup_holder: dict[str, list[str]] = {"names": []}
         self.status.start_progress(self._cancel)
+        self.show_loading("正在写入优先加载覆盖层…")
 
         def work(progress):
             return swapper.apply_batch(
@@ -2463,6 +2553,7 @@ class SwapTab(tk.Frame):
                 on_backup=lambda p: backup_holder["names"].append(p.name))
 
         def done(result):
+            self.hide_loading()
             applied, log = result
             total = sum(n for _plan, n in applied)
             self.status.stop_progress(
@@ -2513,7 +2604,7 @@ class SwapTab(tk.Frame):
 
     # ------------------------------------------------------------- 还原
     def restore(self) -> None:
-        """打开“恢复到最初状态”窗口：只处理 orig_bak，不再列滚动快照。"""
+        """打开“恢复到最初状态”窗口：原始备份 + 优先加载覆盖层。"""
         if self._is_busy():
             messagebox.showinfo(
                 "正在处理", "上一个操作尚未完成，请稍候。", parent=self)
@@ -2522,17 +2613,21 @@ class SwapTab(tk.Frame):
         if not res:
             messagebox.showinfo("提示", "请先选择游戏 res 目录。", parent=self)
             return
-        groups = backup_util.restore_groups(Path(res))
-        if not groups:
+        res_dir = Path(res)
+        groups = backup_util.restore_groups(res_dir)
+        overlay_records = [
+            record for record in self.history.current_records(res_dir)
+            if record.mode == overlay.MODE]
+        if not groups and not overlay_records and not overlay.is_active(res_dir):
             messagebox.showinfo(
-                "没有原始备份",
-                "未找到任何资源包的原始备份。\n"
-                "第一次执行“应用修改”时会为被修改的包自动创建原始备份。",
+                "没有可恢复的修改",
+                "未找到原始备份，也没有优先加载覆盖层。\n"
+                "本工具的新版换装只写覆盖包，原始资源包不会被修改。",
                 parent=self)
             return
         if not self._require_game_closed():
             return
-        self._open_restore_window(groups)
+        self._open_restore_window(groups, overlay_records)
 
     @staticmethod
     def _norm_dst(name: str) -> str:
@@ -2552,7 +2647,9 @@ class SwapTab(tk.Frame):
         return recover.dst_names_for_packages(
             res_dir, self.history.records(res_dir), packages)
 
-    def _open_restore_window(self, groups: list[backup_util.RestoreGroup]) -> None:
+    def _open_restore_window(self, groups: list[backup_util.RestoreGroup],
+                             overlay_records: list[SwapRecord] | None = None) -> None:
+        overlay_records = list(overlay_records or [])
         c = self.theme.colors
         px = self.theme.px
         res_dir = Path(self.res_var.get().strip())
@@ -2580,6 +2677,25 @@ class SwapTab(tk.Frame):
             pad, text="", bg=c["surface"], fg=c["muted"],
             font=self.theme.font_small, anchor="w")
         info.pack(fill="x", pady=(px(4), px(8)))
+
+        overlay_bar = tk.Frame(pad, bg=c["surface"])
+        if overlay_records or overlay.is_active(res_dir):
+            overlay_bar.pack(fill="x", pady=(0, px(8)))
+            try:
+                overlay_text = overlay.describe(res_dir)
+            except overlay.OverlayError:
+                overlay_text = "覆盖包损坏"
+            tk.Label(
+                overlay_bar,
+                text=(f"优先加载覆盖层：{len(overlay_records)} 条换装记录，"
+                      f"{overlay_text}；原始资源包未被修改。"),
+                bg=c["surface"], fg=c["accent"],
+                font=self.theme.font_small, anchor="w").pack(
+                    side="left", fill="x", expand=True)
+            RoundButton(overlay_bar, self.theme, "撤销覆盖层",
+                        variant="danger",
+                        command=lambda: do_restore_overlay()).pack(
+                            side="right", padx=(px(8), 0))
 
         body = tk.Frame(pad, bg=c["surface"])
         body.pack(fill="both", expand=True)
@@ -2641,6 +2757,58 @@ class SwapTab(tk.Frame):
             tree.selection_set(first)
             tree.focus(first)
 
+        def do_restore_overlay(records: list[SwapRecord] | None = None) -> None:
+            records = list(records if records is not None else overlay_records)
+            if not overlay.is_active(res_dir) and not records:
+                messagebox.showinfo("提示", "当前没有优先加载覆盖层。", parent=win)
+                return
+            if not self._require_game_closed(parent=win):
+                return
+            lines = "\n".join(
+                f"  · {rec.source_label or rec.source_key} → "
+                f"{rec.target_label or rec.target_key}"
+                for rec in records[:8])
+            if len(records) > 8:
+                lines += f"\n  · …另有 {len(records) - 8} 项"
+            if not messagebox.askyesno(
+                    "撤销覆盖层",
+                    "将删除 res\\lypack_override.package，并从 packages.ini "
+                    "移除优先加载项。\n"
+                    "原始资源包（obj_char_g / ini 等）不会被修改，"
+                    "所有覆盖外观会立即回到原始状态。\n\n"
+                    f"会清除以下 {len(records)} 条换装记录：\n"
+                    f"{lines or '  （没有对应记录，仅清理覆盖层文件）'}\n\n"
+                    "是否继续？", parent=win, icon="warning"):
+                return
+            self._close_archive_package(overlay.overlay_path(res_dir))
+            self.status.start_progress(self._cancel)
+            loader = LoadingOverlay(win, self.theme)
+            loader.show("正在撤销优先加载覆盖层…")
+
+            def work(progress):
+                return overlay.remove_all(res_dir)
+
+            def done(_changed) -> None:
+                loader.hide()
+                for rec in records:
+                    self.history.remove(res_dir, rec.source_key)
+                self._refresh_history()
+                overlay_bar.pack_forget()
+                refresh()
+                self.status.stop_progress("覆盖层已撤销")
+                messagebox.showinfo(
+                    "撤销完成",
+                    "已删除覆盖包并恢复 packages.ini；原始资源包未修改。",
+                    parent=win)
+
+            def error(exc: Exception, tb: str) -> None:
+                loader.hide()
+                self._error(exc, tb)
+
+            self._task = BackgroundTask(
+                win, work, on_done=done, on_error=error,
+                on_progress=self.status.update_progress).start()
+
         def selected_groups() -> list[backup_util.RestoreGroup]:
             return [ids[iid] for iid in tree.selection() if iid in ids]
 
@@ -2665,6 +2833,8 @@ class SwapTab(tk.Frame):
             for package in packages:
                 self._close_archive_package(package)
             self.status.start_progress(self._cancel)
+            loader = LoadingOverlay(win, self.theme)
+            loader.show("正在重建原始基线…")
 
             def work(progress):
                 for index, package in enumerate(packages, 1):
@@ -2674,6 +2844,7 @@ class SwapTab(tk.Frame):
                 return packages
 
             def done(result) -> None:
+                loader.hide()
                 self.status.stop_progress("原始基线已重建")
                 self.history.mark_pending_for_packages(
                     res_dir, [p.name for p in result],
@@ -2686,8 +2857,12 @@ class SwapTab(tk.Frame):
                     "相关换装记录已标记为“待重新应用”。",
                     parent=win)
 
+            def error(exc: Exception, tb: str) -> None:
+                loader.hide()
+                self._error(exc, tb)
+
             self._task = BackgroundTask(
-                win, work, on_done=done, on_error=self._error,
+                win, work, on_done=done, on_error=error,
                 on_progress=self.status.update_progress).start()
 
         def do_restore(selected: list[backup_util.RestoreGroup] | None = None) -> None:
@@ -2781,6 +2956,8 @@ class SwapTab(tk.Frame):
             for package in close_packages:
                 self._close_archive_package(package)
             self.status.start_progress(self._cancel)
+            loader = LoadingOverlay(win, self.theme)
+            loader.show("正在恢复原始资源包…")
 
             def work(progress):
                 safeties = backup_util.restore_originals(
@@ -2802,6 +2979,7 @@ class SwapTab(tk.Frame):
                 return safeties, failed, errors
 
             def done(result) -> None:
+                loader.hide()
                 safeties, failed, errors = result
                 self.status.stop_progress(
                     f"已恢复 {len(packages)} 个资源包")
@@ -2836,8 +3014,12 @@ class SwapTab(tk.Frame):
                     + f"。{extra}{failed_note}",
                     parent=win)
 
+            def error(exc: Exception, tb: str) -> None:
+                loader.hide()
+                self._error(exc, tb)
+
             self._task = BackgroundTask(
-                win, work, on_done=done, on_error=self._error,
+                win, work, on_done=done, on_error=error,
                 on_progress=self.status.update_progress).start()
 
         def do_cleanup() -> None:
@@ -2941,5 +3123,6 @@ class SwapTab(tk.Frame):
             self._task.cancel()
 
     def _error(self, exc: Exception, tb: str) -> None:
+        self.hide_loading()
         self.status.stop_progress("操作失败")
         messagebox.showerror("出错了", str(exc), parent=self)

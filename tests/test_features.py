@@ -21,7 +21,7 @@ os.environ["LYPACK_CACHE_DIR"] = _CACHE_TMP
 os.environ["LYPACK_META_DIR"] = _META_TMP
 
 from ly.core import (aliasplan, appearance, backup, backupmeta, effectplan,
-                     iniedit, recover, swapper, transaction)  # noqa: E402
+                     iniedit, overlay, recover, swapper, transaction)  # noqa: E402
 from ly.core import catalog as catalog_mod  # noqa: E402
 from ly.core.config import Config  # noqa: E402
 from ly.core.dds import decode_dds  # noqa: E402
@@ -141,7 +141,8 @@ def test_swap() -> None:
         plan = swapper.plan_swap(cat, src, dst)
         captured = {}
         n, log = swapper.apply_swap(
-            cat, plan, on_backup=lambda p: captured.__setitem__("bak", p))
+            cat, plan, on_backup=lambda p: captured.__setitem__("bak", p),
+            write_mode="file")
         assert n >= 2, log
         assert captured["bak"].name.endswith(".orig_bak")
         assert captured["bak"].read_bytes() == original_bytes
@@ -157,7 +158,7 @@ def test_swap() -> None:
 
         # 再次替换：仍然不生成滚动快照，原始备份保持不变
         plan2 = swapper.plan_swap(cat, dst, src)
-        n2, log2 = swapper.apply_swap(cat, plan2)
+        n2, log2 = swapper.apply_swap(cat, plan2, write_mode="file")
         assert n2 >= 2, log2
         assert not list(res.glob("obj_char.package.bak_*"))
         assert orig.read_bytes() == original_bytes
@@ -181,7 +182,8 @@ def test_batch_swap() -> None:
         assert len(batch.plans) == 2
         captured = {}
         applied, log = swapper.apply_batch(
-            cat, batch, on_backup=lambda p: captured.__setitem__("bak", p))
+            cat, batch, on_backup=lambda p: captured.__setitem__("bak", p),
+            write_mode="file")
         assert len(applied) == 2, log
         assert sum(n for _plan, n in applied) >= 4, log
 
@@ -199,6 +201,100 @@ def test_batch_swap() -> None:
             assert pkg.read_entry(qingyi).startswith(b"XMOD-FEIXUE")
             assert pkg.read_entry(feixue).startswith(b"XMOD-QINGYI")
         print("batch swap OK:", sum(n for _plan, n in applied), "replacements")
+
+
+def _write_overlay_demo_ini(res: Path) -> Path:
+    """给演示目录补一个最小 packages.ini，模拟真实客户端加载顺序。"""
+    ini = res.parent / "bin64" / "packages.ini"
+    ini.parent.mkdir(parents=True, exist_ok=True)
+    ini.write_text(
+        "[obj_char]\nFile=res\\obj_char.package\n\n"
+        "[obj_char_g]\nFile=res\\obj_char_g.package\n\n"
+        "[share]\nFile=res\\share.package\n",
+        encoding="utf-8")
+    return ini
+
+
+def test_overlay_swap_and_restore() -> None:
+    """优先加载覆盖层：原始包不动，恢复只删覆盖条目。"""
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        shutil.copytree(DEMO_RES, res)
+        ini = _write_overlay_demo_ini(res)
+        clear_asset_index(res)
+        cat = swapper.load_catalog(res)
+        src, dst = cat.find("青衫"), cat.find("飞雪")
+        assert src and dst
+        original = (res / "obj_char.package").read_bytes()
+
+        batch = swapper.plan_batch(cat, [(src, dst)])
+        applied, log = swapper.apply_batch(cat, batch)
+        assert applied, log
+        plan, count = applied[0]
+        assert count >= 2, log
+        assert plan.mode == swapper.MODE_OVERLAY
+
+        # 原始包、原始备份都不应出现
+        assert (res / "obj_char.package").read_bytes() == original
+        assert not (res / "obj_char.package.orig_bak").exists()
+        assert (res / overlay.PACKAGE_NAME).is_file()
+        assert overlay.package_order(res)[0].name == overlay.PACKAGE_NAME
+        ini_text = ini.read_text(encoding="utf-8")
+        assert "[lypack_override]" in ini_text
+        assert ini_text.index("[lypack_override]") < ini_text.index("[obj_char]")
+        assert (ini.parent / ("packages.ini" + overlay.BACKUP_SUFFIX)).is_file()
+
+        dst_path = next(d for d, _s in plan.replacements
+                        if d.lower().endswith("g_qingyi.xmod"))
+        assert read_asset(res, dst_path).startswith(b"XMOD-FEIXUE")
+
+        hist = SwapHistory(Config(Path(td) / "config.json"))
+        records = hist.add_batch(
+            res, [(plan.original, plan.target, count, plan.replacements)],
+            packages=[p.name for p in plan.packages])
+        result = recover.restore_record_in_res(
+            res, records[0], keep_records=[])
+        assert result.restored, result
+        assert not (res / overlay.PACKAGE_NAME).exists()
+        assert "[lypack_override]" not in ini.read_text(encoding="utf-8")
+        assert not (ini.parent / ("packages.ini" + overlay.BACKUP_SUFFIX)).exists()
+        assert (res / "obj_char.package").read_bytes() == original
+        assert read_asset(res, dst_path).startswith(b"XMOD-QINGYI")
+        print("overlay swap/restore OK:", count, "files")
+
+
+def test_overlay_restore_keeps_other_records() -> None:
+    """恢复一条覆盖层记录时，不能删除其他记录仍在使用的文件。"""
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        shutil.copytree(DEMO_RES, res)
+        _write_overlay_demo_ini(res)
+        clear_asset_index(res)
+        cat = swapper.load_catalog(res)
+        src, dst = cat.find("青衫"), cat.find("飞雪")
+        assert src and dst
+        batch = swapper.plan_batch(cat, [(src, dst), (dst, src)])
+        assert not batch.conflicts, batch.conflicts
+        applied, _log = swapper.apply_batch(cat, batch)
+        assert len(applied) == 2
+
+        hist = SwapHistory(Config(Path(td) / "config.json"))
+        entries = [(plan.original, plan.target, n, plan.replacements)
+                   for plan, n in applied]
+        recs = hist.add_batch(res, entries)
+        first, second = recs
+        result = recover.restore_record_in_res(
+            res, first, keep_records=[second])
+        assert result.restored
+        remaining = overlay.read_entries(res)
+        assert remaining
+        second_names = {d.replace("/", "\\").lower()
+                        for d, _s in second.replacements}
+        assert second_names <= set(remaining)
+        first_names = {d.replace("/", "\\").lower()
+                       for d, _s in first.replacements}
+        assert not (first_names - second_names) & set(remaining)
+        print("overlay keep-other OK:", len(remaining), "files")
 
 
 def test_model_role_mapping() -> None:
@@ -247,7 +343,7 @@ def test_model_role_mapping() -> None:
         assert b"g_new_d" not in mtl and b"g_new_n" not in mtl and b"g_new_s" not in mtl, mtl
 
         batch = swapper.plan_batch(cat, [(old, new)], gender="female")
-        applied, log = swapper.apply_batch(cat, batch)
+        applied, log = swapper.apply_batch(cat, batch, write_mode="file")
         assert applied and applied[0][1] == 5, log
         with PckPackage.open(res / "obj_char_g.package") as pkg:
             data = {e.name: pkg.read_entry(e) for e in pkg.entries}
@@ -444,7 +540,7 @@ def test_xmod_additions_and_restore() -> None:
         assert r"res\obj\weapon\w_old\w_new_d.dds".lower() in added, added
 
         batch = swapper.plan_batch(cat, [(old, new)], gender="female")
-        applied, log = swapper.apply_batch(cat, batch)
+        applied, log = swapper.apply_batch(cat, batch, write_mode="file")
         assert applied, log
         with PckPackage.open(res / "obj_weapon.package") as pkg:
             names = {e.name.replace("/", "\\").lower(): pkg.read_entry(e)
@@ -462,6 +558,48 @@ def test_xmod_additions_and_restore() -> None:
         print("xmod additions restore OK")
 
 
+def test_overlay_additions_and_restore() -> None:
+    """覆盖层追加贴图：原始包不动，恢复时把追加项一起删掉。"""
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        dest = r"res\obj\weapon\w_old\w_old.xmod"
+        source = r"res\obj\weapon\w_new\w_new.xmod"
+        entries = [
+            WriteEntry(r"res\obj\weapon\w_old\w_old.xmod", b"OLD-XMOD"),
+            WriteEntry(r"res\obj\weapon\w_old\w_old.dds", b"OLD-TEX"),
+            WriteEntry(r"res\obj\weapon\w_new\w_new.xmod",
+                       b"NEW-XMOD w_new_d.dds extra_fx.dds"),
+            WriteEntry(r"res\obj\weapon\w_new\w_new_d.dds", b"NEW-TEX"),
+            WriteEntry(r"res\obj\weapon\w_new\extra_fx.dds", b"EXTRA-FX"),
+        ]
+        write_package(res / "obj_weapon.package", entries)
+        original = (res / "obj_weapon.package").read_bytes()
+        old = swapper.ArtItem(key="old", name="旧", sex="2", model=dest,
+                              male_model=dest, female_model=dest,
+                              parts=[swapper.ModelPart("Weapon", dest, dest)])
+        new = swapper.ArtItem(key="new", name="新", sex="2", model=source,
+                              male_model=source, female_model=source,
+                              parts=[swapper.ModelPart("Weapon", source, source)])
+        cat = swapper.Catalog(res_dir=res, items=[old, new], data_dir=res)
+        batch = swapper.plan_batch(cat, [(old, new)], gender="female")
+        applied, log = swapper.apply_batch(cat, batch)
+        assert applied, log
+        plan, _count = applied[0]
+        added = r"res\obj\weapon\w_old\extra_fx.dds".lower()
+        assert added in overlay.read_entries(res)
+        assert (res / "obj_weapon.package").read_bytes() == original
+
+        rec = SwapRecord(source_key="old", source_label="旧",
+                         replacements=plan.replacements,
+                         mode=swapper.MODE_OVERLAY)
+        result = recover.restore_record_in_res(res, rec)
+        assert result.restored, result
+        assert not overlay.overlay_path(res).exists()
+        assert (res / "obj_weapon.package").read_bytes() == original
+        print("overlay additions restore OK")
+
+
 def test_restore_in_res() -> None:
     """按记录恢复要能自己判断条目位于哪个包，不写死 obj_char.package。"""
     with tempfile.TemporaryDirectory() as td:
@@ -473,7 +611,7 @@ def test_restore_in_res() -> None:
         assert src and dst
         hist = SwapHistory(Config(Path(td) / "config.json"))
         batch = swapper.plan_batch(cat, [(src, dst)])
-        applied, log = swapper.apply_batch(cat, batch)
+        applied, log = swapper.apply_batch(cat, batch, write_mode="file")
         assert applied, log
         plan, count = applied[0]
         rec = hist.add(res, src, dst, count, replacements=plan.replacements)
@@ -791,7 +929,8 @@ def test_restore_record() -> None:
         assert not batch.conflicts, batch.conflicts
         captured = {}
         applied, log = swapper.apply_batch(
-            cat, batch, on_backup=lambda p: captured.__setitem__("bak", p))
+            cat, batch, on_backup=lambda p: captured.__setitem__("bak", p),
+            write_mode="file")
         assert len(applied) == 2, log
         entries = [(plan.original, plan.target, n, plan.replacements)
                    for plan, n in applied]
@@ -910,7 +1049,7 @@ def test_restore_blocks_stale() -> None:
         dst = cat.find("飞雪")
         assert src and dst
         batch = swapper.plan_batch(cat, [(src, dst)])
-        applied, log = swapper.apply_batch(cat, batch)
+        applied, log = swapper.apply_batch(cat, batch, write_mode="file")
         assert applied, log
         plan, count = applied[0]
         rec = SwapRecord(source_key=src.key, source_label=src.label,
@@ -2028,7 +2167,8 @@ def test_alias_swap_and_restore() -> None:
         assert plan.model_patches[0]["path"].endswith("itemartstatic.ini")
 
         obj_before = read_asset(res, r"res\obj\char\g_qingyi\g_qingyi.xmod")
-        applied, _log = swapper.apply_batch(cat, batch, backup=True)
+        applied, _log = swapper.apply_batch(
+            cat, batch, backup=True, write_mode="file")
         assert applied and applied[0][1] == 1
         ini_text = read_asset(
             res, r"res\share\item\itemartstatic.ini").decode("gbk")
@@ -2068,7 +2208,8 @@ def test_alias_file_batch_transaction() -> None:
         assert alias_plan is not None and alias_plan.mode == "alias"
         batch = swapper.BatchPlan(
             package=alias_plan.package, plans=[alias_plan, file_plan])
-        applied, _log = swapper.apply_batch(cat, batch, backup=True)
+        applied, _log = swapper.apply_batch(
+            cat, batch, backup=True, write_mode="file")
         assert len(applied) == 2, applied
         ini_text = read_asset(
             res, r"res\share\item\itemartstatic.ini").decode("gbk")
@@ -2142,12 +2283,15 @@ def main() -> None:
     test_catalog_cache()
     test_swap()
     test_batch_swap()
+    test_overlay_swap_and_restore()
+    test_overlay_restore_keeps_other_records()
     test_model_role_mapping()
     test_cross_named_textures()
     test_identity_all_parts()
     test_shared_dir_parts()
     test_xmod_texture_names_preserved()
     test_xmod_additions_and_restore()
+    test_overlay_additions_and_restore()
     test_restore_in_res()
     test_style_effect_restore()
     test_style_conflict_scope()

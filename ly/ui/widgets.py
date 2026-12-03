@@ -682,6 +682,58 @@ class StatusBar(tk.Frame):
             self.msg.configure(text="正在取消…")
 
 
+class LoadingOverlay(tk.Frame):
+    """覆盖整个主窗口的加载遮罩。
+
+    大包读取、覆盖层写入和恢复都在后台线程执行；遮罩只负责告诉用户
+    “程序还在工作”，并在动画期间持续调用 Tk 事件循环，避免窗口被系统
+    判定为无响应。遮罩本身铺满 root，用户不会误点下面的按钮。
+    """
+
+    def __init__(self, master: tk.Misc, theme: Theme) -> None:
+        c = theme.colors
+        px = theme.px
+        super().__init__(master, bg=c["bg"])
+        self.theme = theme
+        self._master = master
+        card = tk.Frame(self, bg=c["surface"], highlightthickness=1,
+                        highlightbackground=c["border"])
+        card.place(relx=0.5, rely=0.5, anchor="center",
+                   width=px(360), height=px(150))
+        tk.Label(card, text="正在处理", bg=c["surface"], fg=c["ink"],
+                 font=theme.font_bold).pack(pady=(px(26), px(6)))
+        self._label = tk.Label(card, text="", bg=c["surface"], fg=c["muted"],
+                               font=theme.font_small, wraplength=px(310))
+        self._label.pack(fill="x", padx=px(24))
+        self._bar = ttk.Progressbar(card, mode="indeterminate",
+                                    length=px(300),
+                                    style="Horizontal.TProgressbar")
+        self._bar.pack(pady=(px(14), px(20)))
+        self._visible = False
+
+    def show(self, text: str = "正在处理…") -> None:
+        self._label.configure(text=text)
+        if not self._visible:
+            self.place(relx=0, rely=0, relwidth=1, relheight=1)
+            self._visible = True
+        self.lift()
+        self._bar.start(16)
+        try:
+            self._master.update_idletasks()
+        except tk.TclError:
+            pass
+
+    def set_text(self, text: str) -> None:
+        self._label.configure(text=text)
+
+    def hide(self) -> None:
+        if not self._visible:
+            return
+        self._bar.stop()
+        self.place_forget()
+        self._visible = False
+
+
 class Toolbar(tk.Frame):
     def __init__(self, parent: tk.Misc, theme: Theme) -> None:
         super().__init__(parent, bg=theme.colors["bg"])

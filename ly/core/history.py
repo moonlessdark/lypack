@@ -86,7 +86,7 @@ class SwapRecord:
     effect_mode: str = ""
     # 模型指向（alias）记录的 ini 行补丁：path/section/key/original/applied。
     model_patches: list[dict] = field(default_factory=list)
-    # file：模型文件替换；alias：只改数据表里的模型指向。
+    # overlay：写优先加载覆盖包；file：旧版整包替换；alias：只改数据表模型指向。
     mode: str = ""
 
     @property

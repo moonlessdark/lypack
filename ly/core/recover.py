@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import backup as backup_util
-from . import backupmeta, effectplan, iniedit, transaction
+from . import backupmeta, effectplan, iniedit, overlay, transaction
 from .history import SwapRecord
 from .pck import PckPackage, WriteEntry, rewrite_package
 from .respaths import clear_asset_index, decode_text, find_asset_exact
@@ -87,6 +87,17 @@ def entry_names(record: SwapRecord) -> list[str]:
             continue
         seen.add(key)
         names.append(dst)
+    # 覆盖层 alias 记录只保存数据表补丁；把数据表本身也算作记录涉及的条目，
+    # 否则恢复时找不到要删除的覆盖文件。旧版 alias 记录另有专用恢复分支。
+    for patch in getattr(record, "model_patches", []) or []:
+        if not isinstance(patch, dict):
+            continue
+        path = str(patch.get("path", ""))
+        key = _norm(path)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        names.append(path)
     return names
 
 
@@ -498,6 +509,89 @@ def _restore_alias_record_in_res(
         sources=packages)
 
 
+def record_is_overlay(res_dir: str | Path, record: SwapRecord) -> bool:
+    """判断记录是否为优先加载覆盖层记录。
+
+    ``mode`` 是首选依据；旧版记录没有 mode 时，若其条目出现在覆盖层里，
+    也按覆盖层恢复，避免误去写原始包。
+    """
+    if getattr(record, "mode", "") == overlay.MODE:
+        return True
+    if getattr(record, "model_patches", None):
+        # 旧版 alias 记录必须回滚原始数据表，不能按覆盖层处理。
+        return False
+    names = {_norm(name) for name in entry_names(record)}
+    if not names:
+        return False
+    try:
+        return bool(names & set(overlay.read_entries(res_dir)))
+    except overlay.OverlayError:
+        return False
+
+
+def _restore_overlay_record_in_res(
+    res_dir: str | Path,
+    record: SwapRecord,
+    *,
+    progress: Callable[[int, int, str], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+    keep_records: list[SwapRecord] | None = None,
+) -> RestoreResult:
+    """从覆盖层删除一条记录的条目；其他记录与原始资源包保持不变。"""
+    res_dir = Path(res_dir)
+    path = overlay.overlay_path(res_dir)
+    try:
+        current = overlay.read_entries(res_dir)
+    except overlay.OverlayError as exc:
+        raise RecoverError(str(exc)) from exc
+    if not current:
+        raise RecoverError(
+            "覆盖层不存在或已经为空；这条记录可能已经恢复。")
+
+    names = {_norm(name) for name in entry_names(record)}
+    remove = names & set(current)
+    if not remove:
+        raise RecoverError(
+            "覆盖层中找不到这条记录涉及的文件；"
+            "请确认没有手动删除过 lypack_override.package。")
+
+    keep: set[str] = set()
+    for other in keep_records or []:
+        if other is record:
+            continue
+        if not record_is_overlay(res_dir, other):
+            continue
+        keep.update(_norm(name) for name in entry_names(other))
+    effective_remove = remove - keep
+    if not effective_remove:
+        raise RecoverError(
+            "这条记录的文件仍被其他换装记录占用，单独恢复会破坏它们的外观；"
+            "请先恢复占用这些文件的记录。")
+
+    safety = backup_util.create_safety(path) if path.is_file() else None
+    merged = {key: value for key, value in current.items()
+              if key not in effective_remove}
+    if should_cancel is not None and should_cancel():
+        raise RecoverError("已取消")
+    try:
+        if merged:
+            overlay.write_entries(
+                res_dir, merged, progress=progress,
+                should_cancel=should_cancel)
+        else:
+            overlay.remove_all(res_dir)
+    except overlay.OverlayError as exc:
+        raise RecoverError(str(exc)) from exc
+
+    clear_asset_index(res_dir)
+    restored = [current[key][0] for key in sorted(effective_remove)]
+    skipped = [name for name in entry_names(record)
+               if _norm(name) not in remove]
+    return RestoreResult(
+        source=path, safety=safety, restored=restored, skipped=skipped,
+        sources=[path] if path.exists() else [])
+
+
 def restore_record_in_res(
     res_dir: str | Path,
     record: SwapRecord,
@@ -507,18 +601,23 @@ def restore_record_in_res(
     backup_keep: int = backup_util.DEFAULT_KEEP,
     level: int = 6,
     on_snapshot: Callable[[Path], None] | None = None,
+    keep_records: list[SwapRecord] | None = None,
 ) -> RestoreResult:
-    """按记录恢复，并自动判断条目当前位于哪个资源包。
+    """按记录恢复，并自动判断条目当前位于覆盖层还是原始资源包。
 
-    真实客户端的模型可能分布在 ``obj_char_b`` / ``obj_char_g`` / ``obj_weapon``
-    等包里；每个包都有自己的 ``*.orig_bak`` 与时间戳快照。先确认所有涉及的
-    原始备份都存在，再逐个包写回，避免恢复到一半才发现某个备份缺失。
+    覆盖层记录只删除 ``lypack_override.package`` 里的对应条目，原始资源包
+    完全没有被修改；旧版文件替换记录仍按 ``*.orig_bak`` 回写。
+    ``keep_records`` 是仍然生效的其他记录，用于避免误删共享条目。
     """
     res_dir = Path(res_dir)
     try:
         transaction.recover_pending(res_dir)
     except transaction.TransactionError as exc:
         raise RecoverError(str(exc)) from exc
+    if record_is_overlay(res_dir, record):
+        return _restore_overlay_record_in_res(
+            res_dir, record, progress=progress, should_cancel=should_cancel,
+            keep_records=keep_records)
     if getattr(record, "model_patches", None):
         return _restore_alias_record_in_res(
             res_dir, record, progress=progress, should_cancel=should_cancel,
