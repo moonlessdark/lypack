@@ -1978,6 +1978,33 @@ def test_alias_swap_and_restore() -> None:
         print("alias swap + record restore OK")
 
 
+def test_alias_file_batch_transaction() -> None:
+    """同一批 alias + 文件替换跨两个包写入时，两个包都必须提交。"""
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        shutil.copytree(DEMO_RES, res)
+        clear_asset_index(res)
+        cat = catalog_mod.load_catalog(res)
+        src = cat.find_by_key("qingyishan")
+        dst = cat.find_by_key("feixue")
+        alias_plan = swapper.plan_alias(cat, src, dst)
+        file_plan = swapper.plan_swap(cat, dst, src)
+        assert alias_plan is not None and alias_plan.mode == "alias"
+        batch = swapper.BatchPlan(
+            package=alias_plan.package, plans=[alias_plan, file_plan])
+        applied, _log = swapper.apply_batch(cat, batch, backup=True)
+        assert len(applied) == 2, applied
+        ini_text = read_asset(
+            res, r"res\share\item\itemartstatic.ini").decode("gbk")
+        assert "FemaleModel=res\\obj\\char\\g_feixue\\g_feixue.xmod" in ini_text
+        target_model = read_asset(
+            res, r"res\obj\char\g_feixue\g_feixue.xmod")
+        assert target_model and target_model.startswith(b"XMOD-QINGYI")
+        assert not list(res.glob("*.lypack_*"))
+        assert not (res / transaction.JOURNAL_NAME).exists()
+        print("alias + file batch transaction OK")
+
+
 def test_alias_history_roundtrip() -> None:
     """alias 记录必须能持久化并通过 history 读回。"""
     with tempfile.TemporaryDirectory() as td:
@@ -2074,6 +2101,7 @@ def main() -> None:
     test_iniedit_patch()
     test_alias_compose()
     test_alias_swap_and_restore()
+    test_alias_file_batch_transaction()
     test_alias_history_roundtrip()
     test_transaction_recovery()
     test_cache_cleanup()
