@@ -385,6 +385,36 @@ def test_shared_dir_parts() -> None:
         print("shared dir parts OK")
 
 
+def test_xmod_texture_names_preserved() -> None:
+    """xmod 引用的贴图必须按源文件名补进目标目录，不能改名成旧贴图名。"""
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        dest = r"res\obj\char\g_old\g_old.xmod"
+        source = r"res\obj\char\g_new\g_new.xmod"
+        write_package(res / "obj_char_g.package", [
+            WriteEntry(dest, b"OLD-XMOD"),
+            WriteEntry(r"res\obj\char\g_old\g_old_d.dds", b"OLD-TEX"),
+            WriteEntry(source, b"g_new_d.dds g_new_n.dds g_new_s.dds"),
+            WriteEntry(r"res\obj\char\g_new\g_new_d.dds", b"NEW-D"),
+            WriteEntry(r"res\obj\char\g_new\g_new_n.dds", b"NEW-N"),
+            WriteEntry(r"res\obj\char\g_new\g_new_s.dds", b"NEW-S"),
+        ])
+        plan = plan_model_pair(res, dest, source, kind="Cloth")
+        assert plan is not None
+        replaced = {dst.lower() for dst, _src in plan.replacements}
+        added = {dst.lower(): (src.lower(), data)
+                 for dst, src, data in plan.additions}
+        assert dest.lower() in replaced
+        # 不能把新贴图改名成 g_old_d.dds；否则新 xmod 找不到 g_new_d.dds。
+        assert r"res\obj\char\g_old\g_old_d.dds".lower() not in replaced
+        for name in ("d", "n", "s"):
+            key = rf"res\obj\char\g_old\g_new_{name}.dds".lower()
+            assert key in added, added
+        assert added[r"res\obj\char\g_old\g_new_d.dds".lower()][1] == b"NEW-D"
+    print("xmod texture names preserved OK")
+
+
 def test_xmod_additions_and_restore() -> None:
     """xmod 内部引用的贴图目标目录没有时，要按源文件名补进去；恢复时删掉。"""
     with tempfile.TemporaryDirectory() as td:
@@ -1933,6 +1963,52 @@ def test_alias_compose() -> None:
     print("alias compose OK")
 
 
+def test_card_clothing_alias_disabled() -> None:
+    """风物志服装改 card.ini 不影响实机外观，必须回退文件替换。"""
+    src = swapper.ArtItem(
+        key="c1", name="源服装", category="服装",
+        subcategory=catalog_mod.SUB_CARD_CLOTHING,
+        male_model="m1", female_model="f1")
+    dst = swapper.ArtItem(
+        key="c2", name="目标服装", category="服装",
+        subcategory=catalog_mod.SUB_CARD_CLOTHING,
+        male_model="m2", female_model="f2")
+    assert not swapper._alias_supported(src, dst)
+    cat = swapper.Catalog(res_dir=Path("."), data_dir=Path("."),
+                          items=[src, dst])
+    assert swapper.plan_alias(cat, src, dst) is None
+    identity = swapper.ArtItem(
+        key="i1", name="身份装", category="服装", subcategory="身份装",
+        male_model="m3", female_model="f3")
+    assert swapper._alias_supported(identity, identity)
+    print("card clothing alias disabled OK")
+
+
+def test_alias_stale_catalog_rejected() -> None:
+    """alias 恢复后若未重新加载，旧 ArtItem 路径不能继续用于文件替换。"""
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        shutil.copytree(DEMO_RES, res)
+        clear_asset_index(res)
+        cat = catalog_mod.load_catalog(res)
+        src = cat.find_by_key("qingyishan")
+        dst = cat.find_by_key("feixue")
+        assert src is not None and dst is not None and src.model_refs
+
+        ctx = aliasplan.AliasContext(cat)
+        assert aliasplan.stale_items(ctx, [src]) == []
+
+        # 模拟“加载后恢复 alias”：内存里仍是旧值，数据表已经变了。
+        ref = next(iter(src.model_refs.values()))
+        ref.raw = ref.raw + "_stale"
+        assert aliasplan.stale_items(ctx, [src]) == [src.label]
+
+        batch = swapper.plan_batch(cat, [(src, dst)], prefer_alias=True)
+        assert batch.conflicts, batch.conflicts
+        assert "重新加载" in batch.conflicts[0], batch.conflicts
+    print("alias stale catalog rejected OK")
+
+
 def test_alias_swap_and_restore() -> None:
     """alias 只改数据表，不写模型包；按记录恢复只回滚对应行。"""
     with tempfile.TemporaryDirectory() as td:
@@ -2070,6 +2146,7 @@ def main() -> None:
     test_cross_named_textures()
     test_identity_all_parts()
     test_shared_dir_parts()
+    test_xmod_texture_names_preserved()
     test_xmod_additions_and_restore()
     test_restore_in_res()
     test_style_effect_restore()
@@ -2100,6 +2177,8 @@ def main() -> None:
     test_identity_grouping()
     test_iniedit_patch()
     test_alias_compose()
+    test_card_clothing_alias_disabled()
+    test_alias_stale_catalog_rejected()
     test_alias_swap_and_restore()
     test_alias_file_batch_transaction()
     test_alias_history_roundtrip()

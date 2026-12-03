@@ -143,6 +143,31 @@ def _norm_value(value: str) -> str:
     return (value or "").strip().replace("/", "\\").casefold()
 
 
+def stale_items(context: "AliasContext", items: list[ArtItem]) -> list[str]:
+    """返回加载后模型字段已被其它操作改写的物品标签。
+
+    alias 恢复/应用只改数据表，内存里的 ``ArtItem`` 仍是旧路径；如果用户
+    连续操作而没有重新加载，文件替换会按旧路径写进错误的模型目录。
+    这里在规划阶段对比当前表值与加载时记录值，提前拒绝这类过期数据。
+    """
+    stale: list[str] = []
+    for item in items:
+        for ref in item.model_refs.values():
+            path = TABLE_PATHS.get(ref.table)
+            if not path:
+                continue
+            index = context.tables.index(path)
+            if index is None:
+                continue
+            current = index.value(ref.section, ref.key)
+            if current is None:
+                continue
+            if _norm_value(current) != _norm_value(ref.raw):
+                stale.append(item.label or item.key)
+                break
+    return stale
+
+
 class AliasContext:
     """一次换装规划共享的数据表缓存与共享段统计。"""
 

@@ -1722,7 +1722,12 @@ class SwapTab(tk.Frame):
                 f"已把「{label}」恢复为原始外观。\n"
                 f"数据来源：{source_names}\n"
                 f"回滚 {len(result.restored)} 个数据行，其他修改保持不变。"
-                f"{extra}", parent=self)
+                f"{extra}\n\n"
+                "将自动重新加载装备数据，避免继续使用恢复前的模型路径。",
+                parent=self)
+            # 恢复改的是 card.ini / itemartstatic.ini；内存里的 ArtItem 仍是
+            # 恢复前的模型路径，不重新加载会把下一次文件替换写进旧目录。
+            self.load_data()
 
         self._task = BackgroundTask(
             self, work, on_done=done, on_error=self._error,
@@ -2339,6 +2344,12 @@ class SwapTab(tk.Frame):
             detail += "\n本次只替换风物志头部，衣服/裤子/鞋子保持当前外观。"
         elif has_card_cloth and part_scope == "body":
             detail += "\n本次只替换风物志衣服（衣/裤/鞋），头部保持当前外观。"
+        if has_card_cloth:
+            selected_label = "男" if self._gender_key() == "male" else "女"
+            # 服装男女模型互相独立；写错性别时游戏内完全不会变化。
+            detail += (f"\n本次服装替换按“{selected_label}”性模型写入。"
+                       "男女模型是两套数据，请确认顶部“性别”与游戏角色一致；"
+                       "不一致时游戏内不会变化。")
         mode_lines = []
         for plan in batch.plans:
             if plan.original is None or plan.target is None:
@@ -2491,6 +2502,11 @@ class SwapTab(tk.Frame):
             messagebox.showinfo("替换完成",
                                 "\n".join(log[:24]) or "没有可替换的资源。",
                                 parent=self)
+            # 模型指向会改数据表；重新加载后，紧接着的文件替换/恢复才会
+            # 使用新的模型路径，而不是启动时缓存的旧路径。
+            if any(plan.mode == swapper.MODE_ALIAS for plan, _n in applied):
+                self.action_info.configure(text="模型指向已写入，正在重新加载数据…")
+                self.load_data()
 
         self._task = BackgroundTask(self, work, on_done=done, on_error=self._error,
                                     on_progress=self.status.update_progress).start()

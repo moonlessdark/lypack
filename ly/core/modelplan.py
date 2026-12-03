@@ -406,13 +406,21 @@ def plan_model_pair(
 
             if ext in _TEXTURE_EXTS:
                 role = source_roles.get(name_lower) or _texture_role(suffix or "")
+                if name_lower in xmod_refs:
+                    # xmod 内部写的是贴图文件名，复制新 xmod 后仍会按这个名字
+                    # 查找。若把贴图改名成当前目录的旧名字，游戏会找不到贴图，
+                    # 表现为整个模型全白；这里只按源文件名替换/追加。
+                    dest_entry = dest_by_base.get(name_lower)
+                    if dest_entry is not None:
+                        add(dest_entry, entry)
+                    continue
                 dest_entry = lookup(ext, keys)
                 if dest_entry is None and name_lower in source_roles:
                     dest_entry = match_by_role(
                         entry, role, source_role_key.get(name_lower, ""))
                 if dest_entry is None:
-                    # xmod / mtl 引用到的贴图会在下面按源文件名追加，不算失败。
-                    if name_lower not in xmod_refs and name_lower not in mtl_refs:
+                    # mtl 引用到的贴图会在下面按源文件名追加，不算失败。
+                    if name_lower not in mtl_refs:
                         plan.unresolved.append(
                             f"目标目录没有对应贴图（{role}）：{dest_model}")
                     continue

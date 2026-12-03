@@ -495,6 +495,18 @@ def _alias_scope(original: ArtItem, target: ArtItem, part_scope: str) -> str:
     return "all"
 
 
+def _alias_supported(original: ArtItem, target: ArtItem) -> bool:
+    """返回该物品能否用模型指向（alias）替换。
+
+    实测「木雅纯风 → 山肤水豢」只改 ``card.ini[886].FemaleModelData`` 后，
+    游戏内完全不变，说明风物志服装的实机外观并不读取客户端 ``card.ini``
+    的 ``ModelData``（可能由卡片技能对应的服务端模型下发）。因此风物志
+    服装统一回退文件替换，保证外观真实生效。
+    """
+    return not (original.subcategory == SUB_CARD_CLOTHING
+                or target.subcategory == SUB_CARD_CLOTHING)
+
+
 def _alias_genders(original: ArtItem, target: ArtItem,
                    gender: str | None) -> list[str]:
     """alias 要改哪些性别的字段：服装按选择性别，其它类型男女都看。"""
@@ -541,6 +553,8 @@ def plan_alias(catalog: Catalog, original: ArtItem, target: ArtItem,
                context: aliasplan.AliasContext | None = None
                ) -> SwapPlan | None:
     """尝试生成模型指向计划；不满足条件返回 None，由调用方回退文件替换。"""
+    if not _alias_supported(original, target):
+        return None
     ctx = context or aliasplan.AliasContext(catalog)
     genders = _alias_genders(original, target, gender)
     scope = _alias_scope(original, target, part_scope)
@@ -577,33 +591,46 @@ def plan_batch(
         if error:
             conflicts.append(f"「{original.label} → {target.label}」{error}")
             continue
+        if alias_ctx is not None:
+            stale = aliasplan.stale_items(alias_ctx, [original, target])
+            if stale:
+                labels = "、".join(dict.fromkeys(stale))
+                conflicts.append(
+                    f"「{original.label} → {target.label}」加载后模型数据已变化"
+                    f"（{labels}），请重新加载装备数据后再操作。")
+                continue
         mode = (effect_modes[index]
                 if effect_modes and index < len(effect_modes) and effect_modes[index]
                 else effect_mode)
         plan: SwapPlan | None = None
         fallback_reason = ""
         if alias_ctx is not None and original.key != target.key:
-            genders = _alias_genders(original, target, gender)
-            scope = _alias_scope(original, target, part_scope)
-            result = alias_ctx.plan(original, target, genders=genders,
-                                    part_scope=scope)
-            if not result.blockers and result.patches:
-                alias_plan = _build_alias_plan(
-                    catalog, original, target, result, mode)
-                # alias 记录只回滚 ini 行；如果还要同步动作特效/整套武技，
-                # 继续走文件替换，避免一条记录混合两种回滚方式。
-                if alias_plan.replacements:
-                    fallback_reason = (
-                        "该资源需要同步特效，改用文件替换以支持完整回滚")
-                else:
-                    plan = alias_plan
-            elif result.blockers:
-                fallback_reason = "；".join(result.blockers)
+            if not _alias_supported(original, target):
+                fallback_reason = (
+                    "风物志服装只改客户端 card.ini 不影响游戏内外观，"
+                    "因此改用文件替换")
             else:
-                # 模型数据已经等于目标（例如之前已经 alias 成同一外观），
-                # 或按部件没有任何可改内容。此时绝不能回退文件替换，
-                # 否则会把目标模型文件再复制进当前目录，产生无意义的 GB 级写入。
-                continue
+                genders = _alias_genders(original, target, gender)
+                scope = _alias_scope(original, target, part_scope)
+                result = alias_ctx.plan(original, target, genders=genders,
+                                        part_scope=scope)
+                if not result.blockers and result.patches:
+                    alias_plan = _build_alias_plan(
+                        catalog, original, target, result, mode)
+                    # alias 记录只回滚 ini 行；如果还要同步动作特效/整套武技，
+                    # 继续走文件替换，避免一条记录混合两种回滚方式。
+                    if alias_plan.replacements:
+                        fallback_reason = (
+                            "该资源需要同步特效，改用文件替换以支持完整回滚")
+                    else:
+                        plan = alias_plan
+                elif result.blockers:
+                    fallback_reason = "；".join(result.blockers)
+                else:
+                    # 模型数据已经等于目标（例如之前已经 alias 成同一外观），
+                    # 或按部件没有任何可改内容。此时绝不能回退文件替换，
+                    # 否则会把目标模型文件再复制进当前目录，产生无意义的 GB 级写入。
+                    continue
         if plan is None:
             plan = plan_swap(catalog, original, target, gender=gender,
                              part_scope=part_scope, effect_mode=mode)

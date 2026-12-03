@@ -133,7 +133,12 @@ python -m PyInstaller --noconfirm --clean LYPackTool.spec
 19. **alias（模型指向）只改数据表，不复制模型文件**；只允许同类型、同性别、
     同部件结构。alias 与文件替换按单件物品互斥，已有记录必须先恢复。
     模型字段来源记录在 `ArtItem.model_refs`，恢复只回滚 `model_patches` 里的
-    `section/key`，禁止整文件覆盖。
+    `section/key`，禁止整文件覆盖。风物志服装例外：实测只改客户端 `card.ini`
+    不影响游戏内外观，必须走文件替换，不得再新增服装 alias 记录。
+    alias 恢复/应用后必须重新加载装备数据；规划阶段用 `model_refs.raw`
+    对比当前表值，发现过期目录时拒绝操作，禁止按旧路径写模型文件。
+    xmod 内部引用的贴图必须按源文件名补进目标目录，不能改名成目标目录的
+    旧贴图名，否则新 xmod 找不到贴图会显示全白。
 20. **写盘前必须严格预检**：目标条目/来源条目缺失、磁盘空间不足时整批拒绝，
     不允许“跳过缺失项继续写”；写包前关闭资源包页已打开的同名包。
 
@@ -262,13 +267,13 @@ python -m PyInstaller --noconfirm --clean LYPackTool.spec
       不再为单个图标 / 贴图重新解析整包；DDS（DXT1/3/5）预览优先走 Pillow。
       页头“清理缓存”删除 `cache` 目录与旧版 `%TEMP%\lypack_preview`，
       不影响配置和备份。
-- [x] alias 模型指向快速模式（2026-12-03，分支 `alias`）：身份装 / 风物志服装 /
-      武器 / 坐骑 / 饰品在满足同类型、同性别、同部件结构时，只改
-      `share.package` 的 `itemartstatic.ini` / `card.ini` 模型引用。
-      风物志服装按 `Cloth/Pants/Shoes/Hat` 逐部件合成，目标缺部件保留当前；
-      整套 / 仅衣服 / 仅头部都适用。alias 记录保存原始行与恢复行，
+- [x] alias 模型指向快速模式（2026-12-03）：身份装 / 风物志武器 / 坐骑 /
+      饰品在满足同类型、同性别、同部件结构时，只改 `share.package` 的
+      `itemartstatic.ini` / `card.ini` 模型引用。alias 记录保存原始行与恢复行，
       “恢复这一项”只回滚对应 `section/key`，不覆盖整个 ini。
       目标需要同步动作特效 / 整套武技时自动回退文件替换。
+      风物志服装不适用：实测只改 `card.ini` 后游戏内不变，统一走文件替换，
+      仍按 `Cloth/Pants/Shoes/Hat` 逐部件处理，目标缺部件保留当前。
 - [x] 写入事务（2026-12-03）：`ly/core/transaction.py` 先预检、生成临时包，
       再统一改名提交；失败/取消自动回滚，崩溃后按 `.lypack_txn.json` 恢复。
       写盘前检查磁盘空间；配置、PckData 提取改为原子替换。
