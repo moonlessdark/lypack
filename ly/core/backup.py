@@ -249,6 +249,8 @@ def restore_originals(
             "磁盘可用空间不足，已停止恢复。\n"
             f"预计需要：{needed / (1024 ** 3):.2f} GB\n"
             f"当前可用：{free / (1024 ** 3):.2f} GB")
+    if should_cancel and should_cancel():
+        raise OSError("已取消")
 
     safeties: list[Path] = []
     for package in packages:

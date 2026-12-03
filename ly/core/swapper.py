@@ -838,6 +838,9 @@ def apply_batch(
         return [], log
 
     # 3) 空间预检 + 原始备份 + 生成临时包 + 事务提交。
+    cancelled = getattr(progress, "cancelled", None)
+    if cancelled is not None and cancelled():
+        raise SwapError("已取消")
     _check_disk_space(res, prepared, backup=backup)
     txn_items: list[tuple[Path, Path]] = []
     temps: list[Path] = []
