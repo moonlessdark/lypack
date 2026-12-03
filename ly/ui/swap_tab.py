@@ -2258,6 +2258,20 @@ class SwapTab(tk.Frame):
             if decision:
                 self._restore_then_apply(stale, catalog)
                 return
+            alias_stale = [record for record, _src, _dst in stale
+                           if getattr(record, "model_patches", None)]
+            if alias_stale:
+                labels = "、".join(
+                    record.source_label or record.source_key
+                    for record in alias_stale[:5])
+                messagebox.showwarning(
+                    "需要先恢复旧外观",
+                    f"以下装备已有模型指向记录：\n  · {labels}\n\n"
+                    "模型指向记录必须先恢复为最初外观，不能直接覆盖；"
+                    "否则原始模型字段和旧换装记录会一起丢失。\n\n"
+                    "请重新应用，并在提示中选择“先恢复旧记录，再应用新外观”。",
+                    parent=self)
+                return
 
         part_scope = self._part_scope()
         modes = self._choose_effect_modes(pairs)
