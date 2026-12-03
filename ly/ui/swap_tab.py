@@ -2285,16 +2285,26 @@ class SwapTab(tk.Frame):
             messagebox.showerror("无法同时修改", "\n\n".join(batch.conflicts),
                                  parent=self)
             return
-        if stale and any(p.mode == swapper.MODE_ALIAS for p in batch.plans):
-            messagebox.showwarning(
-                "需要先恢复旧外观",
-                "模型指向记录必须先恢复为最初外观，不能直接在旧外观上覆盖，"
-                "否则原始模型字段会丢失。\n\n"
-                "请重新应用，并在提示中选择“先恢复旧记录，再应用新外观”。",
-                parent=self)
-            return
         if not batch.plans:
             messagebox.showinfo("提示", "没有可执行的修改。", parent=self)
+            return
+        active_records = self.history.mapping(catalog.res_dir)
+        alias_over_records = [
+            plan.original.label for plan in batch.plans
+            if plan.original is not None
+            and active_records.get(plan.original.key) is not None
+            and (plan.mode == swapper.MODE_ALIAS
+                 or getattr(active_records.get(plan.original.key),
+                            "model_patches", None))]
+        if alias_over_records:
+            labels = "、".join(alias_over_records[:5])
+            messagebox.showwarning(
+                "需要先恢复旧外观",
+                f"以下装备已有模型指向或换装记录：\n  · {labels}\n\n"
+                "模型指向不能叠加在旧记录上，否则恢复时会把旧记录一起清掉、"
+                "但旧模型文件仍然保留。\n\n"
+                "请先在“替换记录”里恢复这些装备，再应用新的模型指向。",
+                parent=self)
             return
         style_plans = [p for p in batch.plans
                        if p.effect_mode == swapper.EFFECT_MODE_STYLE]
