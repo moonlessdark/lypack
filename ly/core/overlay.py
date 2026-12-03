@@ -310,6 +310,11 @@ def write_entries(res_dir: str | Path,
         raise OverlayError("没有要写入覆盖层的内容。")
 
     stage = path.with_name(path.name + ".lypack_new")
+    for leftover in (stage, stage.with_name(stage.name + ".tmp")):
+        try:
+            leftover.unlink(missing_ok=True)
+        except OSError:
+            pass
     previous = path.read_bytes() if path.is_file() else None
     try:
         _write_entries_file(stage, cleaned, progress=progress,
