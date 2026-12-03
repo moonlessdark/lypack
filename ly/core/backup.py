@@ -231,6 +231,10 @@ def restore_originals(
     packages = [Path(package) for package in packages]
     if not packages:
         return []
+    try:
+        transaction.recover_pending(packages[0].parent)
+    except transaction.TransactionError as exc:
+        raise OSError(str(exc)) from exc
     missing = [package for package in packages
                if not original_path(package).is_file()]
     if missing:
