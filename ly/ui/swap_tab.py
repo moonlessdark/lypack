@@ -549,6 +549,24 @@ class SwapTab(tk.Frame):
             return "body"
         return "all"
 
+    def _style_option(
+            self, src: ArtItem, dst: ArtItem
+    ) -> tuple[appearance.AppearanceStyle | None, str]:
+        """返回整套外观武技的 Style 与摘要文案；没有映射时返回 (None, "")。
+
+        摘要（N/N 技能、N 个特效块）在特效选择窗口的第三列单独显示，
+        所以选项文案里不再重复，避免下拉框被长文本截断。
+        """
+        res = self.catalog.res_dir if self.catalog else None
+        style_id = (appearance.style_for_item_key(src.key, res)
+                    or appearance.style_for_item_key(dst.key, res))
+        style = appearance.get_style(style_id, res) if style_id else None
+        if style is None or not style.effects:
+            return None, ""
+        summary = (f"{style.matched}/{style.total} 技能，"
+                   f"{style.effect_count} 个特效块")
+        return style, summary
+
     def _effect_options(self, src: ArtItem, dst: ArtItem) -> dict[str, str]:
         """按当前资源返回可用的特效处理方式（显示文案 -> 模式）。"""
         options = {
@@ -559,14 +577,9 @@ class SwapTab(tk.Frame):
         if src.model_effect or dst.model_effect:
             options[swapper.EFFECT_MODE_PERSISTENT] = \
                 _EFFECT_MODE_LABELS[swapper.EFFECT_MODE_PERSISTENT]
-        res = self.catalog.res_dir if self.catalog else None
-        style_id = (appearance.style_for_item_key(src.key, res)
-                    or appearance.style_for_item_key(dst.key, res))
-        style = appearance.get_style(style_id, res) if style_id else None
-        if style is not None and style.effects:
-            label = (f"整套外观武技：{style.label}"
-                     f"（{style.matched}/{style.total} 技能，"
-                     f"{style.effect_count} 个特效块）")
+        style, _summary = self._style_option(src, dst)
+        if style is not None:
+            label = f"整套外观武技：{style.label}"
             if style.matched < style.total:
                 label += "（部分匹配）"
             if not style.verified:
@@ -586,6 +599,8 @@ class SwapTab(tk.Frame):
     def _choose_effect_modes(self, pairs, preferred=None) -> list[str] | None:
         """应用前按资源实际能力弹出特效选择；没有可选特效时直接返回默认。"""
         options_list = [self._effect_options(src, dst) for src, dst in pairs]
+        # 第三列展示“N/N 技能，N 个特效块”；没有外观武技映射时显示占位文案。
+        summary_list = [self._style_option(src, dst)[1] for src, dst in pairs]
         defaults = []
         for index, (src, dst) in enumerate(pairs):
             preferred_mode = (preferred[index]
@@ -610,8 +625,21 @@ class SwapTab(tk.Frame):
             anchor="w", justify="left").pack(
                 fill="x", padx=px(16), pady=(px(12), px(6)))
 
+        result: list[list[str] | None] = [None]
+
+        def close(value: list[str] | None) -> None:
+            result[0] = value
+            win.grab_release()
+            win.destroy()
+
+        # 按钮先按 bottom 入包：列表再长也只会让滚动区收缩，
+        # 不会把“确定 / 取消”挤出窗口（旧实现按钮排在 expand 的滚动区之后，
+        # 窗口变矮时会被裁掉）。
+        buttons = tk.Frame(win, bg=c["bg"])
+        buttons.pack(side="bottom", fill="x", padx=px(16), pady=(px(8), px(12)))
+
         holder = tk.Frame(win, bg=c["bg"])
-        holder.pack(fill="both", expand=True, padx=px(16), pady=(0, px(8)))
+        holder.pack(fill="both", expand=True, padx=px(16), pady=(0, px(4)))
         canvas = tk.Canvas(holder, bg=c["bg"], highlightthickness=0)
         scroll = ttk.Scrollbar(holder, orient="vertical", command=canvas.yview)
         body = tk.Frame(canvas, bg=c["bg"])
@@ -626,6 +654,27 @@ class SwapTab(tk.Frame):
         canvas.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
 
+        # 表头与每个列表行共用同一套列宽，保证各行下拉框纵向对齐。
+        name_width = px(180)
+        mode_width = px(300)
+        info_width = px(190)
+
+        def configure_columns(frame: tk.Frame) -> None:
+            frame.columnconfigure(0, weight=1, minsize=name_width)
+            frame.columnconfigure(1, weight=0, minsize=mode_width)
+            frame.columnconfigure(2, weight=0, minsize=info_width)
+
+        header = tk.Frame(body, bg=c["bg"])
+        header.pack(fill="x", pady=(0, px(4)))
+        configure_columns(header)
+        for col, text in ((0, "当前物品 → 目标外观"),
+                          (1, "特效处理方式"),
+                          (2, "技能 / 特效块")):
+            tk.Label(header, text=text, bg=c["bg"], fg=c["muted"],
+                     font=self.theme.font_small, anchor="w").grid(
+                         row=0, column=col, sticky="w",
+                         padx=(px(10), px(8)))
+
         choices: list[tuple[tk.StringVar, dict[str, str]]] = []
         rows = 0
         for index, (src, dst) in enumerate(pairs):
@@ -636,11 +685,13 @@ class SwapTab(tk.Frame):
             row = tk.Frame(body, bg=c["surface"], highlightthickness=1,
                            highlightbackground=c["border"])
             row.pack(fill="x", pady=(0, px(6)))
+            configure_columns(row)
             tk.Label(
                 row, text=f"{src.label} → {dst.label}", bg=c["surface"],
                 fg=c["ink"], font=self.theme.font_bold, anchor="w",
-                justify="left", wraplength=px(300)).pack(
-                    side="left", padx=px(10), pady=px(8))
+                justify="left", width=1, wraplength=px(160)).grid(
+                    row=0, column=0, sticky="ew",
+                    padx=(px(10), px(8)), pady=px(8))
             display_to_mode = {display: mode for mode, display in options.items()}
             default_mode = defaults[index]
             var = tk.StringVar(
@@ -649,28 +700,21 @@ class SwapTab(tk.Frame):
                            next(iter(display_to_mode))))
             box = ttk.Combobox(
                 row, textvariable=var, values=list(display_to_mode),
-                state="readonly", font=self.theme.font_small, width=48)
-            box.pack(side="right", padx=px(10), pady=px(8))
+                state="readonly", font=self.theme.font_small, width=1)
+            box.grid(row=0, column=1, sticky="ew",
+                     padx=(0, px(8)), pady=px(8))
+            summary = summary_list[index]
+            tk.Label(
+                row, text=summary or "无技能特效", bg=c["surface"],
+                fg=c["ink_soft"] if summary else c["muted"],
+                font=self.theme.font_small, anchor="w").grid(
+                    row=0, column=2, sticky="w",
+                    padx=(0, px(10)), pady=px(8))
             choices.append((var, display_to_mode))
 
         if not rows:
             win.destroy()
             return defaults
-
-        result: list[list[str] | None] = [None]
-
-        def close(value: list[str] | None) -> None:
-            result[0] = value
-            win.grab_release()
-            win.destroy()
-
-        buttons = tk.Frame(win, bg=c["bg"])
-        buttons.pack(fill="x", padx=px(16), pady=(0, px(12)))
-        RoundButton(buttons, self.theme, "取消", variant="soft",
-                    command=lambda: close(None)).pack(side="right")
-        RoundButton(buttons, self.theme, "确定", variant="primary",
-                    command=lambda: close(selected_modes())).pack(
-                        side="right", padx=(0, px(8)))
 
         def selected_modes() -> list[str]:
             modes = list(defaults)
@@ -683,14 +727,25 @@ class SwapTab(tk.Frame):
                 modes[index] = display_to_mode.get(var.get(), defaults[index])
             return modes
 
+        RoundButton(buttons, self.theme, "取消", variant="soft",
+                    command=lambda: close(None)).pack(side="right")
+        RoundButton(buttons, self.theme, "确定", variant="primary",
+                    command=lambda: close(selected_modes())).pack(
+                        side="right", padx=(0, px(8)))
+
         win.protocol("WM_DELETE_WINDOW", lambda: close(None))
         win.grab_set()
         win.update_idletasks()
-        width = min(px(820), max(px(560), self.winfo_width() - px(80)))
-        height = min(px(620), max(px(220), px(120) + px(56) * rows))
+        # 内容实际请求高度 + 说明文字 / 表头 / 按钮的固定占用；
+        # 超过屏幕高度时封顶，多出的行由滚动区承载。
+        width = min(px(960), max(px(780), self.winfo_width() - px(60)))
+        needed = body.winfo_reqheight() + px(170)
+        screen_h = self.winfo_screenheight()
+        height = max(px(300), min(needed, px(760), screen_h - px(120)))
         x = self.winfo_rootx() + max(0, (self.winfo_width() - width) // 2)
         y = self.winfo_rooty() + max(0, (self.winfo_height() - height) // 2)
         win.geometry(f"{width}x{height}+{x}+{y}")
+        win.minsize(px(780), px(300))
         win.wait_window()
         return result[0]
 
