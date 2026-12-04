@@ -27,6 +27,7 @@ from ..core.catalog import (
     SUB_CARD_ACCESSORY,
     SUB_CARD_CLOTHING,
     SUB_IDENTITY,
+    SUB_IDENTITY_SPECIAL,
     WEAPON_TYPES,
 )
 from ..core.history import SwapHistory, SwapRecord, normalize_dir
@@ -254,7 +255,8 @@ class EquipPicker(tk.Frame):
             # 属于哪个门派；行尾只保留一级分类，避免重复。
             prefix = ""
             type_label = it.type_label
-            if it.subcategory == SUB_IDENTITY and it.identity_subgroup:
+            if (it.subcategory in (SUB_IDENTITY, SUB_IDENTITY_SPECIAL)
+                    and it.identity_subgroup):
                 prefix = f"{it.identity_subgroup} · "
                 type_label = f"身份装·{it.identity_group or '其他'}"
             tag = f"  [{type_label}]" if type_label else ""
@@ -549,7 +551,7 @@ class SwapTab(tk.Frame):
         """按“类型 -> 分类 -> 细分”级联刷新下拉选项。"""
         type_ = self.type_var.get()
         if type_ == CATEGORY_CLOTHING:
-            classes = ("全部", SUB_IDENTITY, "风物志服装")
+            classes = ("全部", SUB_IDENTITY, SUB_IDENTITY_SPECIAL, "风物志服装")
         elif type_ == CATEGORY_WEAPON:
             classes = ("风物志武器",)
         elif type_ == CATEGORY_MOUNT:
@@ -570,6 +572,8 @@ class SwapTab(tk.Frame):
         cls = self.class_var.get()
         if type_ == CATEGORY_CLOTHING and cls == SUB_IDENTITY:
             subs = ("全部",) + IDENTITY_GROUPS
+        elif type_ == CATEGORY_CLOTHING and cls == SUB_IDENTITY_SPECIAL:
+            subs = ("全部",)
         elif type_ == CATEGORY_WEAPON:
             subs = ("全部",) + WEAPON_TYPES
         elif type_ == CATEGORY_ACCESSORY:
@@ -669,25 +673,6 @@ class SwapTab(tk.Frame):
             options[swapper.style_mode(style.style_id)] = label
         return options
 
-    def _default_effect_mode(self, src: ArtItem, dst: ArtItem,
-                             options: dict[str, str],
-                             preferred: str = "") -> str:
-        if preferred:
-            if preferred in options:
-                return preferred
-            # 旧记录只存了 "style"，映射到当前第一套外观。
-            if preferred == swapper.EFFECT_MODE_STYLE:
-                first_style = next(
-                    (mode for mode in options
-                     if swapper.is_style_mode(mode)), "")
-                if first_style:
-                    return first_style
-        first_style = next(
-            (mode for mode in options if swapper.is_style_mode(mode)), "")
-        if src.key == dst.key and first_style:
-            return first_style
-        return swapper.EFFECT_MODE_CARD
-
     def _choose_effect_modes(self, pairs, preferred=None) -> list[str] | None:
         """应用前按资源实际能力弹出特效选择；没有可选特效时直接返回默认。"""
         options_list = [self._effect_options(src, dst) for src, dst in pairs]
@@ -697,7 +682,7 @@ class SwapTab(tk.Frame):
         for index, (src, dst) in enumerate(pairs):
             preferred_mode = (preferred[index]
                               if preferred and index < len(preferred) else "")
-            defaults.append(self._default_effect_mode(
+            defaults.append(swapper.default_effect_mode(
                 src, dst, options_list[index], preferred_mode))
 
         if not any(len(options) > 1 for options in options_list):
@@ -955,6 +940,8 @@ class SwapTab(tk.Frame):
                 subcategory = SUB_IDENTITY
                 if sub != "全部":
                     identity_group = sub
+            elif cls == SUB_IDENTITY_SPECIAL:
+                subcategory = SUB_IDENTITY_SPECIAL
             elif cls == "风物志服装":
                 subcategory = SUB_CARD_CLOTHING
         elif type_ == CATEGORY_WEAPON:
@@ -1103,16 +1090,17 @@ class SwapTab(tk.Frame):
                 "“无外观武技”只改模型或卡牌动作，不会替换整套武技特效。")
 
         self.filter_info = tk.Label(
-            filters, text="身份装与风物志服装不能互转；武器需同类型；服装需同性别。",
+            filters, text="身份装（含特殊）与风物志服装不能互转；武器需同类型；服装需同性别同体型。",
             bg=c["surface"], fg=c["muted"], font=self.theme.font_small,
             anchor="w")
         self.filter_info.pack(side="left", fill="x", expand=True,
                               padx=(0, px(14)))
         ToolTip(self.filter_info,
-                "身份装是一整身模型，风物志服装由衣/帽/裤/鞋多个部件组成，两者不能互转。\n"
+                "身份装与特殊身份装都是整身模型，可以互转；风物志服装由衣/帽/裤/鞋多个部件组成，不能与身份装互转。\n"
                 "身份装列表按门派/势力/世家分组排序；星垂城校服在所属门派下按低/中/高排列。\n"
+                "特殊身份装按商店/商城在售归类，不按门派成长线显示。\n"
                 "风物志服装缺少头部时，只替换它实际拥有的部件，头部保持原样。\n"
-                "武器只允许同类型替换（单剑不能换成双剑）；服装必须支持当前性别。\n"
+                "武器只允许同类型替换（单剑不能换成双剑）；服装必须支持当前性别和体型（小体型不能与成人装互换）。\n"
                 "饰品只允许同部位替换（手部不能换成腰部），不会与服装或其它挂件混排。")
 
         # 部件选择只对“风物志服装”生效：衣服与头部可以分开替换。

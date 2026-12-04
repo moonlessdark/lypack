@@ -53,10 +53,17 @@
 - 预览图按预览区自适应缩放：小图标会放大，大图会缩小，保持原比例
 - 类型筛选：`服装 / 武器 / 坐骑 / 饰品`，左右两侧共用同一套条件；暂不提供“全部”
   （等后续“自由搭配”模式再加入）。筛选栏顺序为“类型 → 性别 → 分类 → 细分”
-  - 服装：身份装（宗派、势力、隐世、世家、帮会、生活、玩法）与风物志服装
-  - 身份装以 `ini\ui\attire\attire_origin.ini` 为白名单；不在白名单里的旧身份装
+  - 服装：普通身份装（宗派、势力、隐世、世家、帮会、生活、玩法）、
+    特殊身份装与风物志服装
+  - 普通身份装以 `ini\ui\attire\attire_origin.ini` 为白名单；不在白名单里的旧身份装
     （如小体型 `s_emei_1_g`）会被隐藏，避免显示成错误的旧名称/图标；
     “玩法”分类取 `ini\form\fashion_suit.ini` 的 `[activity]`
+  - 特殊身份装：商城/商店在售、但不属于普通门派/帮会/生活成长线的身份装。
+    数据来源为 `share\trade\shop.ini`、`shopsingle*.ini`、
+    `share\rule\attributemall\attributemall.ini`、情侣佣兵商店与婚礼喜服表；
+    星垂城校服、门派 N 级封武装、帮会等级装、生活职业装仍归普通身份装。
+    特殊身份装不受 `attire_origin.ini` 白名单限制，例如冰晖裳、遁入永夜、
+    桃花岛、花舞羽衣、青衣阁、刑天身份装、春月柳等都会保留
   - 身份装二级分组：按 `attire_origin.ini` 的段名（`school_* / force_* /
     newschool_* / shijia_*`）区分少林、武当、峨眉、移花宫、西山古墓、慕容世家等；
     中文分组名优先取 `text.package` 的 `interface.idres / phrase.idres`

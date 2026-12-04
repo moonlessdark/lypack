@@ -12,9 +12,10 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Collection
 
 from .catalog import (
     CATEGORY_ACCESSORY,
@@ -32,6 +33,8 @@ from .catalog import (
     REQUIRED_PACKAGES,
     SOURCE_PACKAGES,
     SUB_CARD_CLOTHING,
+    SUB_IDENTITY,
+    SUB_IDENTITY_SPECIAL,
     ArtItem,
     Catalog,
     ModelPart,
@@ -90,6 +93,44 @@ def style_mode(style_id: str) -> str:
     """生成指定风格的特效模式字符串。"""
     style_id = (style_id or "").strip()
     return f"{STYLE_MODE_PREFIX}{style_id}" if style_id else EFFECT_MODE_STYLE
+
+
+def default_effect_mode(original: ArtItem, target: ArtItem,
+                        available: Collection[str],
+                        preferred: str = "") -> str:
+    """返回“特效处理方式”下拉框的默认值。
+
+    优先级：记录里保存的显式模式 > 外观武技（列表中的第一套）>
+    目标卡牌动作特效 > 目标模型自带特效 > 当前物品动作特效 >
+    当前物品模型特效 > 跟随卡牌动作。
+
+    ``available`` 只检查键，可以直接传界面里的 ``模式 -> 显示文案`` 字典；
+    外观武技的先后顺序沿用资源和数据表顺序，多套时取第一套。
+    """
+    if preferred:
+        if preferred in available:
+            return preferred
+        # 旧记录只存了 "style"，映射到当前第一套外观。
+        if preferred == EFFECT_MODE_STYLE:
+            first_style = next(
+                (mode for mode in available if is_style_mode(mode)), "")
+            if first_style:
+                return first_style
+    first_style = next(
+        (mode for mode in available if is_style_mode(mode)), "")
+    if first_style:
+        return first_style
+    # 没有外观武技时优先保留真实存在的外观特效：目标外观优先于当前物品，
+    # 避免把当前物品的特效当成目标外观的默认值。
+    if target.action_effects and EFFECT_MODE_CARD in available:
+        return EFFECT_MODE_CARD
+    if target.model_effect and EFFECT_MODE_PERSISTENT in available:
+        return EFFECT_MODE_PERSISTENT
+    if original.action_effects and EFFECT_MODE_CARD in available:
+        return EFFECT_MODE_CARD
+    if original.model_effect and EFFECT_MODE_PERSISTENT in available:
+        return EFFECT_MODE_PERSISTENT
+    return EFFECT_MODE_CARD
 
 MODE_FILE = "file"
 MODE_ALIAS = "alias"
@@ -279,21 +320,47 @@ def _missing_model_message(item: ArtItem, gender: str | None) -> str:
             "（模型字段为空或无法解析），无法参与替换。")
 
 
+_IDENTITY_SUBCATEGORIES = (SUB_IDENTITY, SUB_IDENTITY_SPECIAL)
+
+# 小体型/灵巧型身份装的键名特征。它们和成人体型共用 NeedSex 字段，
+# 只看性别会把 b_s_ / g_s_ / s_*_b 与成人装放行，实机会出现骨骼比例错位。
+_SMALL_BODY_KEY_RE = re.compile(
+    r"(?:^b_s_|^g_s_|^s_[a-z0-9_]+_[bg]$|^marry_[bg]s_)", re.I)
+
+
+def _is_identity_subcategory(subcategory: str) -> bool:
+    return subcategory in _IDENTITY_SUBCATEGORIES
+
+
+def _is_small_body(item: ArtItem) -> bool:
+    return any(_SMALL_BODY_KEY_RE.search(text or "")
+               for text in (item.key, item.qname, item.source_section))
+
+
+def _same_clothing_structure(original: ArtItem, target: ArtItem) -> bool:
+    """身份装（含特殊身份装）彼此可换；身份装与风物志服装不可换。"""
+    if original.subcategory == target.subcategory:
+        return True
+    return (_is_identity_subcategory(original.subcategory)
+            and _is_identity_subcategory(target.subcategory))
+
+
 def validate_pair(original: ArtItem, target: ArtItem,
                   gender: str | None = None) -> str:
     """检查一组“当前物品 -> 目标外观”是否允许替换，返回空串表示通过。
 
     规则来自实测数据：
-    - 身份装是整身模型（Suit），风物志服装是衣/帽/裤/鞋分部件，两者不能互转；
+    - 身份装/特殊身份装都是整身模型（Suit），可以互转；
+    - 身份装与风物志服装的衣/帽/裤/鞋分部件结构不同，不能互转；
     - 风物志武器必须同 ItemType（单剑不能换成双剑）；
     - 坐骑按战马 / 珍兽 / 机关 / 趣味分组，只允许同组互换；
-    - 服装必须支持当前选择的性别。
+    - 服装必须支持当前选择的性别；小体型不能和成人身份装互转。
     """
     if original.category != target.category:
         return "只能替换同一类型：服装→服装、武器→武器、坐骑→坐骑、饰品→饰品。"
     if original.category == CATEGORY_CLOTHING:
-        if original.subcategory != target.subcategory:
-            return ("身份装与风物志服装结构不同，不能互相替换。\n"
+        if not _same_clothing_structure(original, target):
+            return ("身份装（含特殊身份装）与风物志服装结构不同，不能互相替换。\n"
                     "身份装是一整身模型，风物志服装由衣/帽/裤/鞋多个部件组成，"
                     "互相替换只会改到其中一部分。")
         if gender:
@@ -301,6 +368,12 @@ def validate_pair(original: ArtItem, target: ArtItem,
                 if not item.supports_gender(gender):
                     return (f"「{item.label}」不支持{_gender_label(gender)}性外观，"
                             "只能替换相同性别的服装。")
+        if (_is_identity_subcategory(original.subcategory)
+                and _is_identity_subcategory(target.subcategory)
+                and _is_small_body(original) != _is_small_body(target)):
+            return ("小体型身份装与成人身份装不能互相替换：\n"
+                    "两者共用 NeedSex 字段，但骨骼和模型比例不同。"
+                    "请选择相同体型的身份装。")
     elif original.category == CATEGORY_WEAPON:
         if original.detail_type != target.detail_type:
             left = original.detail_type or "未知武器"

@@ -13,6 +13,25 @@
 - ly/core/recover.py 恢复共享动作表时按记录里的行 / 块逐条回滚，文件仍被其他记录使用时写回部分恢复后的内容，而不是保留未回滚的旧值；同一行被多条记录占用时直接拒绝，避免互相覆盖。
 - ly/ui/swap_tab.py 应用前检查本次动作行是否已被其他记录占用，冲突时提示先恢复旧记录。
 
+**2026-12-04**
+
+### 优化
+
+- ly/core/swapper.py 新增 default_effect_mode()：默认值按显式记录 > 外观武技（第一套）> 目标卡牌动作特效 > 目标模型特效 > 当前物品动作特效 > 当前物品模型特效 > 跟随卡牌动作排序，供选择特效处理方式窗口使用。
+- ly/ui/swap_tab.py 的 _choose_effect_modes() 改用该函数，不同物品之间只要带外观武技也默认选中第一套。
+
+**2026-12-05**
+
+### 新增
+
+- ly/core/catalog.py 新增 SUB_IDENTITY_SPECIAL、SPECIAL_SHOP_TABLES 和 mark_special_identity_items()：从 shop.ini / shopsingle*.ini / attributemall.ini / sweetemploy shopitem / origin_marry_item 收集在售特殊身份装，排除星垂城校服、门派 N 级封武装、帮会等级装和生活职业装。
+- ly/ui/swap_tab.py 的分类下拉新增“特殊身份装”，特殊项不再显示身份装二级分组。
+
+### 修复
+
+- ly/core/swapper.py 的 validate_pair() 允许普通身份装与特殊身份装互转；新增小体型键名判断，体型不一致时拒绝替换。
+- ly/core/cache.py 目录缓存 schema 升到 21，旧缓存自动失效。
+
 ## [2.1.1] - 2026-12-04
 
 ### 新增

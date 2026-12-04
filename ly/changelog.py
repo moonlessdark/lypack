@@ -93,6 +93,55 @@ PENDING: tuple[PendingChange, ...] = (
             )),
         ),
     ),
+    PendingChange(
+        date="2026-12-04",
+        notes=(
+            ("优化", (
+                "“选择特效处理方式”的默认选项改为优先外观武技；"
+                "没有外观武技时再按资源已有的外观特效选择。",
+            )),
+        ),
+        sections=(
+            ("优化", (
+                "ly/core/swapper.py 新增 default_effect_mode()：默认值按"
+                "显式记录 > 外观武技（第一套）> 目标卡牌动作特效 > "
+                "目标模型特效 > 当前物品动作特效 > 当前物品模型特效 > "
+                "跟随卡牌动作排序，供选择特效处理方式窗口使用。",
+                "ly/ui/swap_tab.py 的 _choose_effect_modes() 改用该函数，"
+                "不同物品之间只要带外观武技也默认选中第一套。",
+            )),
+        ),
+    ),
+    PendingChange(
+        date="2026-12-05",
+        notes=(
+            ("新增", (
+                "服装筛选新增“特殊身份装”：商城/商店在售、但不是普通门派/"
+                "帮会/生活成长线的身份装会单独归类，冰晖裳、遁入永夜、"
+                "桃花岛、花舞羽衣、青衣阁、刑天身份装等不再被白名单隐藏。",
+            )),
+            ("修复", (
+                "特殊身份装与普通身份装现在可以互相替换；小体型身份装"
+                "不会再被当成成人身份装放行，避免骨骼比例错位。",
+            )),
+        ),
+        sections=(
+            ("新增", (
+                "ly/core/catalog.py 新增 SUB_IDENTITY_SPECIAL、"
+                "SPECIAL_SHOP_TABLES 和 mark_special_identity_items()："
+                "从 shop.ini / shopsingle*.ini / attributemall.ini / "
+                "sweetemploy shopitem / origin_marry_item 收集在售特殊身份装，"
+                "排除星垂城校服、门派 N 级封武装、帮会等级装和生活职业装。",
+                "ly/ui/swap_tab.py 的分类下拉新增“特殊身份装”，"
+                "特殊项不再显示身份装二级分组。",
+            )),
+            ("修复", (
+                "ly/core/swapper.py 的 validate_pair() 允许普通身份装与"
+                "特殊身份装互转；新增小体型键名判断，体型不一致时拒绝替换。",
+                "ly/core/cache.py 目录缓存 schema 升到 21，旧缓存自动失效。",
+            )),
+        ),
+    ),
 )
 
 

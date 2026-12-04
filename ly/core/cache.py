@@ -39,7 +39,7 @@ INDEX_CACHE_SCHEMA = 1
 # 18：外观书卡牌绑定优先取 desc2 “解锁风物志卡牌”，并过滤只有通用动作的旧武器。
 # 19：新增普通坐骑（new_ride / show_ride），坐骑展开 body + bridge 部件。
 # 20：屏蔽武道风物志 / 万影镜天服装（多为旧风物志、身份装复用）。
-CATALOG_CACHE_SCHEMA = 20
+CATALOG_CACHE_SCHEMA = 21
 
 
 def cache_root() -> Path:

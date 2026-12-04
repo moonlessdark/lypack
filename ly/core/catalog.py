@@ -62,6 +62,23 @@ DATA_FILES = {
     "phrase": r"res\text\chineses\phrase.idres",
 }
 
+# “特殊身份装”的判定来源：这些表里的身份装是商城/商店购买或兑换的。
+# 只用于分类，不参与模型解析，因此不加入 DATA_FILES、也不写入 PckData。
+SPECIAL_SHOP_TABLES = (
+    r"res\share\trade\shop.ini",
+    r"res\share\trade\shopsingle.ini",
+    r"res\share\trade\shopsingleconfig.ini",
+    r"res\share\sweetemploy\shop\shopitem.ini",
+    r"res\share\task\origin\origin_marry_item.ini",
+    r"res\share\rule\attributemall\attributemall.ini",
+)
+
+# 普通门派/帮会/生活成长线即使出现在商店里，也不算“特殊身份装”。
+_SPECIAL_SHOP_SCHOOL_RE = re.compile(
+    r"^(?:shaolin|wudang|emei|gaibang|junzi|jinyi|jile|tangmen)\d+$", re.I)
+_SPECIAL_SHOP_GUILD_RE = re.compile(
+    r"^(?:guildlevel\d+|guildleader(?:new)?|guildnormalnew)$", re.I)
+
 # 真实客户端的首选来源包；演示数据只有一个 ini.package，找不到时会自动回退。
 DATA_PACKAGE_HINTS = {
     "stringname": "text.package",
@@ -105,6 +122,9 @@ CATEGORY_ACCESSORY = "饰品"
 CATEGORY_OTHER = "其他"
 
 SUB_IDENTITY = "身份装"
+# 商店/商城在售、但不是普通门派/帮会/生活成长线的身份装。
+# 仍按“身份装”的整身模型处理，换装时可与普通身份装互转。
+SUB_IDENTITY_SPECIAL = "特殊身份装"
 SUB_CARD_CLOTHING = "风物志·服装"
 SUB_CARD_WEAPON = "风物志·武器"
 SUB_CARD_ACCESSORY = "风物志"
@@ -533,7 +553,10 @@ class ArtItem:
             self.model = self.male_model or self.female_model
         if not self.icon:
             self.icon = self.male_icon or self.female_icon
-        # 预先把可搜索字段拼成一个小写串，列表过滤时不再逐项 lower()。
+        self._rebuild_search()
+
+    def _rebuild_search(self) -> None:
+        """重建可搜索串；分类被重新标记后也要调用，否则搜不到新分类名。"""
         self._search = "\0".join(
             (self.name, self.key, self.model, self.icon,
              self.category, self.subcategory,
@@ -563,6 +586,8 @@ class ArtItem:
     @property
     def type_label(self) -> str:
         """列表 / 详情里显示的分类文本。"""
+        if self.subcategory == SUB_IDENTITY_SPECIAL:
+            return SUB_IDENTITY_SPECIAL
         if self.subcategory == SUB_IDENTITY:
             label = f"身份装·{self.identity_group or '其他'}"
             if self.identity_subgroup:
@@ -638,7 +663,9 @@ class Catalog:
                detail_type: str | None = None,
                has_appearance: bool | None = None) -> list[ArtItem]:
         text = text.strip().lower()
-        sort_identity = bool(subcategory == SUB_IDENTITY or identity_group)
+        sort_identity = bool(
+            subcategory in (SUB_IDENTITY, SUB_IDENTITY_SPECIAL)
+            or identity_group)
         out = []
         for it in self.items:
             if category and it.category != category:
@@ -840,6 +867,132 @@ def filter_identity_items(
             item.identity_group = rule
         kept.append(item)
     return kept, hidden
+
+
+def _collect_special_shop_keys(
+    res_dir: Path,
+    items: list["ArtItem"],
+) -> set[str]:
+    """收集商店/商城在售的特殊身份装键。
+
+    只从商店表里取“实际商品”，再排除普通成长线：
+    - 星垂城 ``newXX01..03``、门派 N 级封武装、帮会等级装、生活职业装；
+    - 冰晖裳、遁入永夜、桃花岛、花粉、情侣佣兵、婚礼喜服等保留。
+
+    返回的是 ``ArtItem.key``，调用方还需要用 ``key/qname/source_section``
+    三个别名去匹配，因为商店表有时写段名（``cloth_nightwar_001``），
+    有时写 QName（``nightwar_sf_black``）。
+    """
+    alias_to_keys: dict[str, set[str]] = {}
+    for item in items:
+        if item.subcategory != SUB_IDENTITY:
+            continue
+        for alias in (item.key, item.qname, item.source_section):
+            alias = (alias or "").strip().lower()
+            if alias:
+                alias_to_keys.setdefault(alias, set()).add(item.key)
+
+    if not alias_to_keys:
+        return set()
+
+    # shopsingleconfig.ini 把“包装道具”映射到真实商品；先建表再展开。
+    wrappers: dict[str, str] = {}
+    data = read_asset(res_dir, r"res\share\trade\shopsingleconfig.ini")
+    if data:
+        current = ""
+        for raw in decode_text(data).splitlines():
+            line = raw.strip().lstrip("\ufeff")
+            match = _SECTION_RE.match(line)
+            if match:
+                current = match.group(1).strip().lower()
+                continue
+            if current and line.lower().startswith("r="):
+                actual = line.split("=", 1)[1].split(";", 1)[0].strip().lower()
+                if actual:
+                    wrappers[current] = actual
+
+    found: set[str] = set()
+    for rel in SPECIAL_SHOP_TABLES:
+        data = read_asset(res_dir, rel)
+        if not data:
+            continue
+        for raw in decode_text(data).splitlines():
+            line = raw.strip().lstrip("\ufeff")
+            if not line or line.startswith((";", "#", "//")):
+                continue
+            section = _SECTION_RE.match(line)
+            if section:
+                # shopitem.ini / sweetemploy 的段名本身就是商品 ID。
+                tokens = [section.group(1).strip()]
+            elif "=" in line:
+                left, right = line.split("=", 1)
+                left = left.strip().lower()
+                right = right.strip()
+                tokens = []
+                if left == "itemid":
+                    tokens.append(right)
+                elif left == "r":
+                    tokens.append(right.split(";", 1)[0].strip())
+                else:
+                    # shop.ini 的 ``0=item,...``；shopsingle 的 ``0=0;item``。
+                    first = right.split(",", 1)[0].strip()
+                    if first and not first.isdigit():
+                        tokens.append(first)
+                    if ";" in right:
+                        after = right.split(";", 1)[1].split(",", 1)[0].strip()
+                        if after:
+                            tokens.append(after)
+            else:
+                continue
+            for token in tokens:
+                key = token.strip().lower()
+                key = wrappers.get(key, key)
+                found.update(alias_to_keys.get(key, ()))
+
+    special: set[str] = set()
+    for item_key in found:
+        if STAR_CITY_RE.match(item_key):
+            continue
+        if _SPECIAL_SHOP_SCHOOL_RE.match(item_key):
+            continue
+        if _SPECIAL_SHOP_GUILD_RE.match(item_key):
+            continue
+        if item_key.startswith("sh_"):
+            continue
+        special.add(item_key)
+    return special
+
+
+def mark_special_identity_items(res_dir: Path,
+                                items: list["ArtItem"]) -> int:
+    """把商店在售的特殊身份装标记为 ``SUB_IDENTITY_SPECIAL``。
+
+    必须在 :func:`filter_identity_items` 之前调用：特殊身份装不再受
+    ``attire_origin.ini`` 白名单过滤，像冰晖裳这种“在售但不在白名单”的
+    条目会保留下来。
+    """
+    special = _collect_special_shop_keys(res_dir, items)
+    if not special:
+        return 0
+    changed = 0
+    for item in items:
+        if item.subcategory != SUB_IDENTITY:
+            continue
+        aliases = {
+            (item.key or "").strip().lower(),
+            (item.qname or "").strip().lower(),
+            (item.source_section or "").strip().lower(),
+        }
+        if not aliases & special:
+            continue
+        item.subcategory = SUB_IDENTITY_SPECIAL
+        item.equip_type = SUB_IDENTITY_SPECIAL
+        item.identity_group = ""
+        item.identity_subgroup = ""
+        item.identity_order = 0
+        item._rebuild_search()
+        changed += 1
+    return changed
 
 
 def _find_key(d: dict[str, str], names: tuple[str, ...]) -> str:
@@ -1736,6 +1889,9 @@ def load_catalog(
                 identity_rules[key] = IdentityRule("玩法", "")
 
     items, unresolved_eq = _build_equipment_items(res_dir, equipment, art, strings)
+    # 商店/商城在售的特殊身份装先单独归类：它们不走 attire_origin.ini 白名单，
+    # 否则冰晖裳、花舞羽衣、桃花岛等会被当成旧身份装隐藏。
+    mark_special_identity_items(res_dir, items)
     hidden_identity = 0
     if attire_sections:
         items, hidden_identity = filter_identity_items(items, identity_rules)

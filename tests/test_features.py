@@ -831,6 +831,47 @@ def test_style_conflict_scope() -> None:
     print("style conflict scope OK")
 
 
+def test_default_effect_mode() -> None:
+    """下拉框默认值：外观武技优先，其次才是外观特效。"""
+    card = swapper.EFFECT_MODE_CARD
+    persistent = swapper.EFFECT_MODE_PERSISTENT
+    style_a = swapper.style_mode("2006")
+    style_b = swapper.style_mode("2019")
+    plain = swapper.ArtItem(key="plain", name="无特效")
+    effect = swapper.ArtItem(key="effect", name="卡牌特效",
+                             action_effects=["light_move_1"])
+    model = swapper.ArtItem(key="model", name="模型特效",
+                            model_effect="fx_1")
+
+    # 有外观武技时默认第一套，即使当前物品和目标物品不是同一个。
+    assert swapper.default_effect_mode(
+        plain, effect, {card: "", style_a: "", style_b: ""}) == style_a
+    # 多套时取传入顺序里的第一套（界面按列表顺序传入）。
+    assert swapper.default_effect_mode(
+        plain, effect, {card: "", style_b: "", style_a: ""}) == style_b
+    # 没有外观武技时，目标卡牌动作特效优先于常驻饰品。
+    assert swapper.default_effect_mode(
+        plain, effect, {card: "", persistent: ""}) == card
+    # 目标只有模型自带特效时默认常驻饰品。
+    assert swapper.default_effect_mode(
+        plain, model, {card: "", persistent: ""}) == persistent
+    # 目标没有特效时再看当前物品。
+    assert swapper.default_effect_mode(
+        effect, plain, {card: "", persistent: ""}) == card
+    assert swapper.default_effect_mode(
+        model, plain, {card: "", persistent: ""}) == persistent
+    # 两边都没有特效时保持“跟随卡牌动作”。
+    assert swapper.default_effect_mode(
+        plain, plain, {card: "", persistent: ""}) == card
+    # 显式记录优先；旧记录只存 style 时映射到第一套。
+    assert swapper.default_effect_mode(
+        plain, effect, {card: "", style_a: ""}, preferred=style_a) == style_a
+    assert swapper.default_effect_mode(
+        plain, effect, {card: "", style_a: "", style_b: ""},
+        preferred=swapper.EFFECT_MODE_STYLE) == style_a
+    print("default effect mode OK")
+
+
 def test_batch_conflict() -> None:
     """两组修改争用同一个目标条目时，应被识别为冲突。"""
     # 两件装备共用同一个模型条目，却要改成不同外观 -> 目标条目冲突
@@ -2378,6 +2419,90 @@ def test_identity_whitelist() -> None:
     print("identity whitelist OK")
 
 
+def test_special_identity_category() -> None:
+    """商店在售身份装归入“特殊身份装”，普通成长线和星垂城校服不误收。"""
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        write_package(res / "share.package", [
+            WriteEntry(r"res\share\trade\shop.ini", (
+                "[shop_test]\n"
+                "0=yihuagong02,1,3,0,0,1,6,2930,0\n"
+                "0=newem01,1,3,0,0,1,13,14471,0\n"
+                "0=wudang09,1,3,0,0,1,1,0,0\n"
+                "0=guildlevel01,1,3,0,0,1,0,0,0\n"
+                "0=sh_gs_01,1,3,0,0,1,0,0,0\n"
+            ).encode("utf-8")),
+            WriteEntry(r"res\share\trade\shopsingle.ini", (
+                "[Shop_nightcity_005]\n"
+                "0=0;item_test\n"
+            ).encode("utf-8")),
+            WriteEntry(r"res\share\trade\shopsingleconfig.ini", (
+                "[item_test]\n"
+                "r=cloth_nightwar_001;;;;FIN_PropPoint,5400;113133;1\n"
+            ).encode("utf-8")),
+            WriteEntry(r"res\share\sweetemploy\shop\shopitem.ini", (
+                "[sweetemploy_1_a]\n"
+                "yz=100000\n"
+            ).encode("utf-8")),
+            WriteEntry(r"res\share\task\origin\origin_marry_item.ini", (
+                "[origin_marry_item]\n"
+                "r=marry_g_03\n"
+            ).encode("utf-8")),
+            WriteEntry(r"res\share\rule\attributemall\attributemall.ini", (
+                "[1]\n"
+                "ItemID=dh_origin_9_y\n"
+            ).encode("utf-8")),
+        ])
+        clear_asset_index(res)
+
+        def make(key: str, section: str = "") -> swapper.ArtItem:
+            model = rf"res\obj\char\g_{key}\g_{key}.xmod"
+            return swapper.ArtItem(
+                key=key, name=key, qname=key, category="服装",
+                subcategory=catalog_mod.SUB_IDENTITY,
+                source_section=section or key, model=model,
+                parts=[swapper.ModelPart("Suit", model, model)])
+
+        special = [
+            make("yihuagong02"),
+            make("nightwar_sf_black", "cloth_nightwar_001"),
+            make("sweetemploy_1_a"),
+            make("marry_g_03"),
+            make("dh_origin_9", "dh_origin_9_y"),
+        ]
+        normal = [
+            make("newem01"),
+            make("wudang09"),
+            make("guildlevel01"),
+            make("sh_gs_01"),
+        ]
+        items = special + normal
+        changed = catalog_mod.mark_special_identity_items(res, items)
+        assert changed == len(special), changed
+        for item in special:
+            assert item.subcategory == catalog_mod.SUB_IDENTITY_SPECIAL, item.key
+            assert item.type_label == catalog_mod.SUB_IDENTITY_SPECIAL
+            assert item.matches("特殊身份装"), item.key
+        for item in normal:
+            assert item.subcategory == catalog_mod.SUB_IDENTITY, item.key
+
+        # 普通身份装 ↔ 特殊身份装：同性别可换；小体型与成人装拒绝。
+        adult = make("normal_adult")
+        small = make("s_qyg_1_g")
+        small.parts = [swapper.ModelPart("NewSuit", "", small.model)]
+        small._rebuild_search()
+        assert swapper.validate_pair(adult, special[0], "female") == ""
+        assert "体型" in swapper.validate_pair(adult, small, "female")
+        card = swapper.ArtItem(
+            key="card", name="风物志", category="服装",
+            subcategory=catalog_mod.SUB_CARD_CLOTHING, model=adult.model,
+            parts=[swapper.ModelPart("Cloth", adult.model, adult.model)])
+        assert "结构" in swapper.validate_pair(special[0], card, "female")
+        clear_asset_index(res)
+    print("special identity category OK")
+
+
 def test_identity_grouping() -> None:
     """身份装二级分组：段名 -> 门派名，星垂城三套补进宗派。"""
     attire = (
@@ -2823,6 +2948,7 @@ def main() -> None:
     test_restore_in_res()
     test_style_effect_restore()
     test_style_conflict_scope()
+    test_default_effect_mode()
     test_batch_conflict()
     test_backup()
     test_restore_groups_and_safety()
@@ -2851,6 +2977,7 @@ def main() -> None:
     test_waist_effect_swap()
     test_identity_whitelist()
     test_identity_grouping()
+    test_special_identity_category()
     test_iniedit_patch()
     test_alias_compose()
     test_card_clothing_alias_disabled()
