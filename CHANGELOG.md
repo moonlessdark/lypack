@@ -5,38 +5,29 @@
 
 ## [未发布]
 
-**2026-12-04**
+暂无暂存改动。
 
-### 修复
-
-- ly/core/swapper.py 的整套外观武技始终同时执行动作表覆盖与 actioneffect.xml 默认 EffectItem 替换；此前动作表有内容时会跳过默认块，2005 金顶绵掌等玩家技能仍按服务器默认动作播放时看不到变化。
-- ly/core/swapper.py 新增 merge_style_payloads()：plan_batch 允许同批不同 style:* 记录共用 actioneffect.xml / skill_action_list.ini / skill_replace_action.ini，按 effect_patches 里的行 / 块键合并；只有两套风格改到同一行 / 块，或与 card-effect 等独占记录混用时才提示分次。
-- ly/core/effectplan.py 新增 style_line_map() / apply_style_lines()，与 revert_style_lines() 对称，用于按 段名|键 合并 ini 行。
-
-**2026-12-04**
-
-### 修复
-
-- ly/core/swapper.py 的覆盖层写入允许 effect_patches 涉及的 skill_action_list.ini / skill_replace_action.ini / actioneffect.xml 与已存在条目合并，不再因为上一个外观记录占用了动作表而拒绝写入。
-- ly/core/recover.py 恢复共享动作表时按记录里的行 / 块逐条回滚，文件仍被其他记录使用时写回部分恢复后的内容，而不是保留未回滚的旧值；同一行被多条记录占用时直接拒绝，避免互相覆盖。
-- ly/ui/swap_tab.py 应用前检查本次动作行是否已被其他记录占用，冲突时提示先恢复旧记录。
-
-**2026-12-04**
-
-### 优化
-
-- ly/core/swapper.py 新增 default_effect_mode()：默认值按显式记录 > 外观武技（第一套）> 目标卡牌动作特效 > 目标模型特效 > 当前物品动作特效 > 当前物品模型特效 > 跟随卡牌动作排序，供选择特效处理方式窗口使用。
-- ly/ui/swap_tab.py 的 _choose_effect_modes() 改用该函数，不同物品之间只要带外观武技也默认选中第一套。
-
-**2026-12-05**
+## [2.1.2] - 2026-12-04
 
 ### 新增
 
 - ly/core/catalog.py 新增 SUB_IDENTITY_SPECIAL、SPECIAL_SHOP_TABLES 和 mark_special_identity_items()：从 shop.ini / shopsingle*.ini / attributemall.ini / sweetemploy shopitem / origin_marry_item 收集在售特殊身份装，排除星垂城校服、门派 N 级封武装、帮会等级装和生活职业装。
 - ly/ui/swap_tab.py 的分类下拉新增“特殊身份装”，特殊项不再显示身份装二级分组。
 
+### 优化
+
+- ly/core/swapper.py 新增 default_effect_mode()：默认值按显式记录 > 外观武技（第一套）> 目标卡牌动作特效 > 目标模型特效 > 当前物品动作特效 > 当前物品模型特效 > 跟随卡牌动作排序，供选择特效处理方式窗口使用。
+- ly/ui/swap_tab.py 的 _choose_effect_modes() 改用该函数，不同物品之间只要带外观武技也默认选中第一套。
+- README / AGENT.md 文档整理：覆盖模式实现细节集中到 AGENT.md 4.1，README 仅保留用户可见说明。
+
 ### 修复
 
+- ly/core/swapper.py 的整套外观武技始终同时执行动作表覆盖与 actioneffect.xml 默认 EffectItem 替换；此前动作表有内容时会跳过默认块，2005 金顶绵掌等玩家技能仍按服务器默认动作播放时看不到变化。
+- ly/core/swapper.py 新增 merge_style_payloads()：plan_batch 允许同批不同 style:* 记录共用 actioneffect.xml / skill_action_list.ini / skill_replace_action.ini，按 effect_patches 里的行 / 块键合并；只有两套风格改到同一行 / 块，或与 card-effect 等独占记录混用时才提示分次。
+- ly/core/effectplan.py 新增 style_line_map() / apply_style_lines()，与 revert_style_lines() 对称，用于按 段名|键 合并 ini 行。
+- ly/core/swapper.py 的覆盖层写入允许 effect_patches 涉及的 skill_action_list.ini / skill_replace_action.ini / actioneffect.xml 与已存在条目合并，不再因为上一个外观记录占用了动作表而拒绝写入。
+- ly/core/recover.py 恢复共享动作表时按记录里的行 / 块逐条回滚，文件仍被其他记录使用时写回部分恢复后的内容，而不是保留未回滚的旧值；同一行被多条记录占用时直接拒绝，避免互相覆盖。
+- ly/ui/swap_tab.py 应用前检查本次动作行是否已被其他记录占用，冲突时提示先恢复旧记录。
 - ly/core/swapper.py 的 validate_pair() 允许普通身份装与特殊身份装互转；新增小体型键名判断，体型不一致时拒绝替换。
 - ly/core/cache.py 目录缓存 schema 升到 22，旧缓存自动失效。
 

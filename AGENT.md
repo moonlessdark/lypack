@@ -131,14 +131,8 @@ python -m PyInstaller --noconfirm --clean LYPackTool.spec
     修改，禁止直接还原，必须先“重建原始基线”。
 17. **重建基线会删除旧 `orig_bak`**，把当前包作为新基线，并把涉及该包的换装记录
     标记为 `pending`（待重新应用）；不要直接删除这些记录。
-18. **新版换装默认写优先加载覆盖层**：`res\lypack_override.package` 放在
-    `packages.ini` 最前面；客户端同名条目先加载者优先（`bin/fxpackage.dll`
-    的 `PackFileSys::LoadConfig` 实测会跳过后面包的同名文件）。不要退回
-    修改 2~3GB 原始包。覆盖层读写必须走 `ly/core/overlay.py`：先写临时
-    文件、重新打开校验内容和条目数、再原子替换；`packages.ini` 首次修改
-    前保存 `packages.ini.lypack_bak`，同样原子写入。按记录恢复只删除该记录
-    涉及的覆盖条目，删除最后一条时移除 ini 节并删除覆盖包。
-    覆盖层不能叠加在旧版文件替换记录上，必须先恢复旧记录。
+18. **新版换装默认写优先加载覆盖层**：不要退回修改 2~3GB 原始包。
+    覆盖层读写必须走 `ly/core/overlay.py`；具体机制、备份与恢复流程见 4.1。
 19. **多资源包写入必须走 `ly/core/transaction.py`**：先预检、生成
     `<包名>.lypack_new`，再统一改名提交；失败/取消自动回滚，崩溃后下次启动按
     `.lypack_txn.json` 恢复。不要退回“逐个包直接覆盖”的写法。
@@ -153,6 +147,41 @@ python -m PyInstaller --noconfirm --clean LYPackTool.spec
       旧贴图名，否则新 xmod 找不到贴图会显示全白。
 21. **写盘前必须严格预检**：目标条目/来源条目缺失、磁盘空间不足时整批拒绝，
     不允许“跳过缺失项继续写”；写包前关闭资源包页已打开的同名包。
+
+### 4.1 覆盖模式实现细节
+
+覆盖模式的完整实现约定如下；README 只保留用户可见说明，修改覆盖逻辑时同步更新本节。
+
+- 客户端 `bin64\packages.ini` 按书写顺序加载资源包；存在 `bin\packages.ini`
+  时同步修改。实测 `fxpackage.dll` 的 `PackFileSys::LoadConfig` 遇到同名条目
+  会记录 `file already exists` 并跳过后面的包，即**先加载的包优先**。
+- 工具把覆盖包固定为 `res\lypack_override.package`，并在 `packages.ini`
+  最前面写入 `[lypack_override]` 节：
+
+  ```ini
+  [lypack_override]
+  File=res\lypack_override.package
+
+  [obj_char_g]
+  File=res\obj_char_g.package
+  ```
+
+- 覆盖包只收集换装实际改动的 `.xmod` / `.dds` / `.ini` / `.xml` 等文件；
+  多次换装累积在同一个覆盖包里，通常只有几 MB。
+- 原始 `obj_char_b/g`、`obj_weapon`、`ini`、`share` 等资源包不修改。
+- 覆盖层按完整包内路径匹配，不依赖文件原本位于哪个 `.package`。
+- 恢复一条记录 = 从覆盖包删除对应条目；删除最后一条时，同时移除
+  `packages.ini` 的节并删除覆盖包。
+- `packages.ini` 首次修改前保存为 `packages.ini.lypack_bak`；覆盖包每次重写前
+  保存上一份为 `lypack_override.package.restore_bak`。
+- 覆盖包和 `packages.ini` 都使用临时文件 + 原子替换；写入前检查磁盘空间，
+  异常退出不会留下半截文件。
+- 覆盖包写入走 `overlay.write_entries()`：先写临时文件，再重新打开校验条目数
+  和内容，校验通过后才原子替换正式文件。
+- 加载换装数据时调用 `overlay.reconcile()` 自愈：覆盖包存在就确保已启用，
+  覆盖包不存在就清理残留的 ini 节。
+- 旧版直接文件替换记录仍按 `<包名>.orig_bak` 恢复；覆盖模式不能叠加在旧记录上，
+  升级时先恢复旧记录。
 
 ---
 

@@ -19,7 +19,8 @@
 
 - ``2.0.0``：项目重构后的初始版本；
 - ``2.0.1`` ~ ``2.0.9``：覆盖式更新（override）之前的版本；
-- ``2.1.0``：override 分支的初始版本（优先加载覆盖层）。
+- ``2.1.0``：override 分支的初始版本（优先加载覆盖层）；
+- ``2.1.1`` ~ ``2.1.2``：外观武技、特殊身份装与稳定性更新。
 """
 
 from __future__ import annotations
@@ -70,18 +71,56 @@ class PendingChange:
 #         ),
 #     ),
 # )
-PENDING: tuple[PendingChange, ...] = (
-    PendingChange(
+PENDING: tuple[PendingChange, ...] = ()
+
+
+# 最新版本放最前面。
+RELEASES: tuple[Release, ...] = (
+    Release(
+        version="2.1.2",
         date="2026-12-04",
         notes=(
+            ("新增", (
+                "服装筛选新增“特殊身份装”：商城 / 商店在售、但不属于普通"
+                "门派 / 帮会 / 生活成长线的身份装会单独归类，冰晖裳、"
+                "遁入永夜、桃花岛、花舞羽衣、青衣阁、刑天身份装等不再被"
+                "过滤隐藏。",
+            )),
+            ("优化", (
+                "“选择特效处理方式”的默认选项改为优先外观武技；没有外观武技"
+                "时再按资源已有的外观特效选择。",
+            )),
             ("修复", (
-                "修复整套外观武技在部分武器上“动作表已修改、技能特效没变”"
-                "的问题；现在会同时替换默认技能特效块。",
-                "同一批应用多套不同外观武技时不再要求分次；共用的动作配置"
-                "与特效块会自动合并。",
+                "修复多套外观武技同时使用时，第二套提示“目标文件已在覆盖层"
+                "中”的问题；现在可以同时保留，恢复其中一项不会影响另一项。",
+                "修复部分武器在动作表已修改时，默认技能特效仍未替换的问题；"
+                "整套外观武技现在会同时替换默认技能特效块。",
+                "修复同时应用多套外观武技时，恢复其中一套会影响其它技能"
+                "配置的问题。",
+                "特殊身份装与普通身份装现在可以互相替换；小体型身份装不会"
+                "再被当成成人身份装放行，避免骨骼比例错位。",
             )),
         ),
         sections=(
+            ("新增", (
+                "ly/core/catalog.py 新增 SUB_IDENTITY_SPECIAL、"
+                "SPECIAL_SHOP_TABLES 和 mark_special_identity_items()："
+                "从 shop.ini / shopsingle*.ini / attributemall.ini / "
+                "sweetemploy shopitem / origin_marry_item 收集在售特殊身份装，"
+                "排除星垂城校服、门派 N 级封武装、帮会等级装和生活职业装。",
+                "ly/ui/swap_tab.py 的分类下拉新增“特殊身份装”，"
+                "特殊项不再显示身份装二级分组。",
+            )),
+            ("优化", (
+                "ly/core/swapper.py 新增 default_effect_mode()：默认值按"
+                "显式记录 > 外观武技（第一套）> 目标卡牌动作特效 > "
+                "目标模型特效 > 当前物品动作特效 > 当前物品模型特效 > "
+                "跟随卡牌动作排序，供选择特效处理方式窗口使用。",
+                "ly/ui/swap_tab.py 的 _choose_effect_modes() 改用该函数，"
+                "不同物品之间只要带外观武技也默认选中第一套。",
+                "README / AGENT.md 文档整理：覆盖模式实现细节集中到 "
+                "AGENT.md 4.1，README 仅保留用户可见说明。",
+            )),
             ("修复", (
                 "ly/core/swapper.py 的整套外观武技始终同时执行动作表覆盖与 "
                 "actioneffect.xml 默认 EffectItem 替换；此前动作表有内容时会"
@@ -95,19 +134,6 @@ PENDING: tuple[PendingChange, ...] = (
                 "ly/core/effectplan.py 新增 style_line_map() / "
                 "apply_style_lines()，与 revert_style_lines() 对称，用于按"
                 " 段名|键 合并 ini 行。",
-            )),
-        ),
-    ),
-    PendingChange(
-        date="2026-12-04",
-        notes=(
-            ("修复", (
-                "修复应用第二套外观武技时提示“目标文件已在覆盖层中”的问题；"
-                "不同外观武技现在可以同时保留，恢复其中一项不会影响另一项。",
-            )),
-        ),
-        sections=(
-            ("修复", (
                 "ly/core/swapper.py 的覆盖层写入允许 effect_patches 涉及的 "
                 "skill_action_list.ini / skill_replace_action.ini / "
                 "actioneffect.xml 与已存在条目合并，不再因为上一个外观记录"
@@ -117,56 +143,6 @@ PENDING: tuple[PendingChange, ...] = (
                 "的旧值；同一行被多条记录占用时直接拒绝，避免互相覆盖。",
                 "ly/ui/swap_tab.py 应用前检查本次动作行是否已被其他记录占用，"
                 "冲突时提示先恢复旧记录。",
-            )),
-        ),
-    ),
-    PendingChange(
-        date="2026-12-04",
-        notes=(
-            ("优化", (
-                "“选择特效处理方式”的默认选项改为优先外观武技；"
-                "没有外观武技时再按资源已有的外观特效选择。",
-            )),
-        ),
-        sections=(
-            ("优化", (
-                "ly/core/swapper.py 新增 default_effect_mode()：默认值按"
-                "显式记录 > 外观武技（第一套）> 目标卡牌动作特效 > "
-                "目标模型特效 > 当前物品动作特效 > 当前物品模型特效 > "
-                "跟随卡牌动作排序，供选择特效处理方式窗口使用。",
-                "ly/ui/swap_tab.py 的 _choose_effect_modes() 改用该函数，"
-                "不同物品之间只要带外观武技也默认选中第一套。",
-            )),
-        ),
-    ),
-    PendingChange(
-        date="2026-12-05",
-        notes=(
-            ("新增", (
-                "服装筛选新增“特殊身份装”：商城/商店在售、但不是普通门派/"
-                "帮会/生活成长线的身份装会单独归类，冰晖裳、遁入永夜、"
-                "桃花岛、花舞羽衣、青衣阁、刑天身份装等不再被白名单隐藏。",
-            )),
-            ("修复", (
-                "特殊身份装与普通身份装现在可以互相替换；小体型身份装"
-                "不会再被当成成人身份装放行，避免骨骼比例错位。",
-            )),
-            ("移除", (
-                "移除未对外发布的 alias 模型指向模式；实测该模式修改客户端"
-                "数据表后游戏内不生效。新换装统一走文件替换。",
-            )),
-        ),
-        sections=(
-            ("新增", (
-                "ly/core/catalog.py 新增 SUB_IDENTITY_SPECIAL、"
-                "SPECIAL_SHOP_TABLES 和 mark_special_identity_items()："
-                "从 shop.ini / shopsingle*.ini / attributemall.ini / "
-                "sweetemploy shopitem / origin_marry_item 收集在售特殊身份装，"
-                "排除星垂城校服、门派 N 级封武装、帮会等级装和生活职业装。",
-                "ly/ui/swap_tab.py 的分类下拉新增“特殊身份装”，"
-                "特殊项不再显示身份装二级分组。",
-            )),
-            ("修复", (
                 "ly/core/swapper.py 的 validate_pair() 允许普通身份装与"
                 "特殊身份装互转；新增小体型键名判断，体型不一致时拒绝替换。",
                 "ly/core/cache.py 目录缓存 schema 升到 22，旧缓存自动失效。",
@@ -178,11 +154,6 @@ PENDING: tuple[PendingChange, ...] = (
             )),
         ),
     ),
-)
-
-
-# 最新版本放最前面。
-RELEASES: tuple[Release, ...] = (
     Release(
         version="2.1.1",
         date="2026-12-04",
