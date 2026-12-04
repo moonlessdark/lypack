@@ -160,7 +160,9 @@ python -m PyInstaller --noconfirm --clean LYPackTool.spec
 - [x] 换装类型筛选（2026-12-01）：服装 / 武器 / 坐骑 / 饰品；服装再分身份装
       （宗派、势力、隐世、世家、帮会、生活、玩法）与风物志服装；
       武器按风物志 11 类细分；饰品按手部/腰部/背部/披风/面具细分；
-      坐骑只开放战马。界面与 `swapper.plan_batch()` 双层校验：
+      坐骑按 `show_ride.ini` 分为战马 / 珍兽 / 机关 / 趣味；普通坐骑（鹿、
+      牛、骆驼等）与风物志战马共用换装流程，只允许同组替换。
+      界面与 `swapper.plan_batch()` 双层校验：
       性别必须一致、细分必须一致、身份装与风物志服装禁止互转。
 - [x] 筛选栏顺序（2026-12-02）：类型下拉移除“全部”，默认“服装”；性别紧跟
       类型，之后才是分类、细分。定位记录/清单项时会按目标类型自动切换
@@ -230,13 +232,47 @@ python -m PyInstaller --noconfirm --clean LYPackTool.spec
       `wuji.ini [wuji_skill_waiguan]` 读取风格技能列表，按 `fwz_` 前缀、
       去门派前缀、数字前补下划线等真实命名习惯匹配 `actioneffect.xml`；
       结果带 `matched / total / effect_count`，未验证风格标注“待验证”。
-      卡牌绑定仍从 `tool_item.ini` 的 `book_fwz_*` → `UseCondition` →
-      `condition.ini` 的 `CardRec` 解析，失败退回 `ITEM_STYLES`。
+      卡牌绑定优先读 `desc2.idres` 的“获取途径：解锁风物志卡牌【…】”，
+      再按 `stringname.idres` 的 `card_item_<ID>` 反查卡牌 ID；旧客户端
+      没有描述时退回 `tool_item.ini` 的 `book_fwz_*` → `UseCondition` →
+      `condition.ini` 的 `CardRec`。`UseCondition` 只是使用前置条件，不能
+      单独作为卡牌自带外观武技的依据；武器卡还要确认 `MainSkillID` 在
+      `actioneffect.xml` 中有自己的 `fwz_weapon_*` 块（`fwz_wepaon_*` 历史
+      拼写会自动修正），只有通用动作的旧武器不绑定。饰品（MainType=5）
+      没有 `MainSkillID`，按描述/条件直接绑定。
       金顶绵掌·莲华（2005）与谪仙剑法·春翠（2021）为硬编码已验证项，优先于
       自动发现结果；其余风格均为未验证。
       详情栏“外观武技”显示风格名（未验证时带“（待验证）”）。
       整套外观替换只影响本机客户端，其他玩家 / NPC 使用同一招式时也会变化。
       `style` 模式允许“当前物品 → 同一物品”，只应用技能特效、不写模型条目。
+- [x] 外观武技动作级覆盖（2026-12-04）：只改 `actioneffect.xml` 的默认特效块
+      不够——客户端按 `skill_action_list.ini` / `skill_replace_action.ini`
+      选择动作段落，默认仍会走 `CS_*` / `wuji_*` / `hj_*` / `wuji_hj_*`，
+      变招子特效不会跟着变。现在 `ly/core/styleplan.py` 把技能实际会命中的
+      所有默认动作改写成同一风格的 `fwz_*` / `fwz2_*` 动作段落：
+      `CS_*` → `fwz_CS_*`，`wuji_*` → `fwz_wuji_*`（不存在时退回
+      `fwz_CS_*`），`hj_*` / `wuji_hj_*` 同理。洞天箫法第 7 式的
+      `wj_yxjf07_L1..L6` 蓄力块、`_baoqi` / `_fh` 等变招由 `fwz_CS_jz_yxjf07`
+      动作段落完整触发；神箭九策的 `wuji_` / `hj_` / 空中式也一并覆盖。
+      动作补丁按 ini 行（`段名|键`）回滚，只撤销本次改到的行；
+      风格发现始终读原始资源包，避免覆盖层里的 `fwz_` / `fwz2_` 前缀互相污染。
+- [x] 多套外观选择（2026-12-04）：同一张卡可能解锁多套外观武技
+      （`card:486` 盘龙腾焰弓 = 2006 龙焰 / 2019 墨渊；
+      `card:386` 血杀刀法卡 = 2003 归觐 / 2020 雷狱）。特效选择窗口的外观
+      下拉框现在列出全部风格，选择结果用 `style:<风格ID>` 记录；
+      旧记录里的 `style` 仍映射到第一套，保持兼容。
+- [x] 外观武技全量复查（2026-12-04）：客户端当前 22 套风格全部有
+      `fwz_` / `fwz2_` 动作前缀和可覆盖动作，`matched == total`；
+      多外观卡牌只有 `card:486`（龙焰 / 墨渊）和 `card:386`（归觐 / 雷狱）。
+      `card:263` / `card:264`（天剑绝刀双刀鞘 / 双剑鞘）仍按已知规则排除：
+      只有通用 `fwz_weapon_daojian01`，没有自己的 `fwz_weapon_*` 块。
+      复查中个别 `_creat` / `_whack` / 数字后缀动作没有独立外观段落，但它们是
+      动画引用、共享子动作或未被技能引用的死数据，不是玩家技能入口，未发现
+      新的未覆盖武学。
+- [x] 外观武技筛选（2026-12-04）：查询条件栏新增“外观武技”下拉，只在
+      类型为武器 / 饰品时显示，可选“全部 / 有外观武技 / 无外观武技”；
+      `Catalog.filter(has_appearance=...)` 按 `ArtItem.appearance_style`
+      是否为空过滤，左右两个候选列表共用同一条件。
 - [x] 外观武技专用回滚（2026-12-02）：换装记录新增 `effect_patches`，
       保存被替换的原始 `CS_*` 块；“恢复这一项”只回滚这些块，
       不把整个 `actioneffect.xml` 覆盖成 `orig_bak`，避免冲掉其它卡牌特效。
@@ -483,8 +519,11 @@ for pkg_path in sorted(res.glob("*.package")):
   会在列表里只显示“身份装·大类”，需要补 `IDENTITY_SUBGROUP_LABELS` 兜底。
   星垂城校服依赖 `fashion_suit.ini` 宗派段的 `newXX01..03`；客户端若改成
   其它命名或增加第 4 档，需要同步调整 `STAR_CITY_RE` / `STAR_CITY_TIERS`。
-- 坐骑目前只收录 `card.ini` 的 `MainType=3`（战马）；`new_ride.ini` 里的普通坐骑
-  没有可用的模型路径映射，暂未纳入“普通战马 ↔ 风物志战马”替换。
+- 坐骑收录 `card.ini` 的 `MainType=3`（风物志战马）和 `new_ride.ini` 的普通坐骑，
+  按 `show_ride.ini` 分为战马 / 珍兽 / 机关 / 趣味。普通坐骑的真实模型入口是
+  `res\ini\npc\<stem>.ini` 的 `horse` / `bridge`，不能只按 itemartstatic 里的
+  裸路径解析；少数组合坐骑只有 `[COMPOSITE] mount=`。水下坐骑可能缺
+  `Tpose_02.xmod`，此时保留 body 部件，bridge 不参与替换。
 - “常驻饰品”特效模式只是把来源 `effectmodel.ini` 复制到目标目录，
   依赖目标模型存在相同骨骼（如 `Model::ZZZ01`）；骨骼不一致时可能不显示或位置偏移。
   该模式不修改 `actioneffect.xml`，因此不会让服务器未启用的外观武技变成可用；
@@ -495,6 +534,14 @@ for pkg_path in sorted(res.glob("*.package")):
   - 2021 谪仙剑法·春翠：默认块是 `wuji_CS_em_ynjf01..07`；第 8 式（怒气招）
     默认拆成 `wuji_CS_em_ynjf08_1..3`，已按 `08_1 -> 08a`、`08_2 -> 08b`、
     `08_3 -> 08c` 补充映射。7 个普通技能与第 8 式均已实测生效。
+  - 2006 神箭九策·龙焰（盘龙腾焰弓）：旧版只替换 `CS_jh_sjjc*` 默认块，
+    客户端实际走 `wuji_*` / `hj_*` 时完全看不到变化，表现为“只有模型生效”。
+    现在改为动作表覆盖，`CS_*` / `wuji_*` / `hj_*` / `wuji_hj_*` 与空中式
+    全部指向 `fwz_CS_jh_sjjc*`，待实机确认。
+  - 2016 洞天箫法·鸾歌（鸾歌有信）：第 7 式默认由 `wj_yxjf07_L1..L6`
+    蓄力块和 `yxjf07_01..05` 变招组成；旧版只匹配到 6/7 个技能，第 7 式
+    与变招不会变化。现在第 7 式走 `fwz_CS_jz_yxjf07` 动作段落，包含
+    `_1.._4`、`_baoqi`、`_fh` 等完整子特效，待实机确认。
   - 其余风格由 `wuji.ini` + `actioneffect.xml` 自动发现，均标注“待验证”；
     弹窗会显示 `matched / total`，部分匹配（如 2013 只匹配 1/8）可能只替换
     部分技能，应用前请确认计数。替换默认块后，本机看到的其他玩家 / NPC

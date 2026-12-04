@@ -23,6 +23,7 @@ from ..core.catalog import (
     CATEGORY_MOUNT,
     CATEGORY_WEAPON,
     IDENTITY_GROUPS,
+    MOUNT_SUBCATEGORIES,
     SUB_CARD_ACCESSORY,
     SUB_CARD_CLOTHING,
     SUB_IDENTITY,
@@ -66,6 +67,11 @@ def _part_label(kind: str) -> str:
     return _PART_LABELS.get((kind or "").lower(), kind or "部件")
 
 
+# 带有“外观武技书”的风物志武器 / 饰品在列表名称前加这个标记，
+# 与特效标记“✦”区分开，方便一眼筛出可整套替换的条目。
+_APPEARANCE_MARK = "❖ "
+
+
 # 特效移植方式：显示文案与 core 常量分开，配置里只存稳定值。
 _EFFECT_MODE_LABELS = {
     swapper.EFFECT_MODE_CARD: "跟随卡牌动作",
@@ -96,7 +102,7 @@ class EquipPicker(tk.Frame):
         self.items: list[ArtItem] = []
         self.current: ArtItem | None = None
         self.gender: str | None = None
-        self.filter_state = (None, None, None, None)  # 大类/子类/身份归属/武器类型
+        self.filter_state = (None, None, None, None, None)  # 大类/子类/身份归属/细分/外观武技
         self.badges: dict[str, SwapRecord] = {}
         self._list_after = None
         self._thumb_cache: OrderedDict = OrderedDict()
@@ -177,9 +183,11 @@ class EquipPicker(tk.Frame):
     def set_filter(self, category: str | None = None,
                    subcategory: str | None = None,
                    identity_group: str | None = None,
-                   detail_type: str | None = None) -> None:
+                   detail_type: str | None = None,
+                   has_appearance: bool | None = None) -> None:
         """更新类型筛选（不改变搜索词与性别）。"""
-        state = (category, subcategory, identity_group, detail_type)
+        state = (category, subcategory, identity_group, detail_type,
+                 has_appearance)
         if state == self.filter_state:
             return
         self.filter_state = state
@@ -235,13 +243,15 @@ class EquipPicker(tk.Frame):
             return
         labels: list[str] = []
         replaced_rows: list[int] = []
-        category, subcategory, identity_group, detail_type = self.filter_state
+        category, subcategory, identity_group, detail_type, has_appearance = \
+            self.filter_state
         for it in self.catalog.filter(self.search_var.get(), limit=PICKER_LIMIT,
                                       gender=self.gender,
                                       category=category,
                                       subcategory=subcategory,
                                       identity_group=identity_group,
-                                      detail_type=detail_type):
+                                      detail_type=detail_type,
+                                      has_appearance=has_appearance):
             self.items.append(it)
             # 身份装按门派/势力分组后，在行首显示二级分组，长名称也一眼能看出
             # 属于哪个门派；行尾只保留一级分类，避免重复。
@@ -255,8 +265,13 @@ class EquipPicker(tk.Frame):
                 tag += "  [面部特效]" if it.face_effect_id else "  [模型缺失]"
             replaced = self.badges.get(it.key)
             effect = "✦ " if it.effect_label else ""
+            appearance = (
+                _APPEARANCE_MARK
+                if it.appearance_style
+                and it.category in (CATEGORY_WEAPON, CATEGORY_ACCESSORY)
+                else "")
             labels.append(
-                f"{'✓ ' if replaced else ''}{effect}{prefix}{it.label}{tag}")
+                f"{'✓ ' if replaced else ''}{effect}{appearance}{prefix}{it.label}{tag}")
             if replaced:
                 replaced_rows.append(len(labels) - 1)
         if labels:
@@ -279,6 +294,7 @@ class EquipPicker(tk.Frame):
                     "_d / _n / _s 角色匹配，因此这里可能为空。")
         if key == "外观武技":
             return ("该资源关联的外观武技书风格；只在“整套外观武技”特效模式下生效。\n"
+                    "列表名称前的 ❖ 表示该风物志武器 / 饰品带外观武技书。\n"
                     "替换范围是整套技能特效，仅本机客户端可见。")
         return self._detail_full.get(key, "")
 
@@ -467,6 +483,7 @@ class SwapTab(tk.Frame):
         self.type_var = tk.StringVar(value=CATEGORY_CLOTHING)
         self.class_var = tk.StringVar(value="全部")
         self.sub_var = tk.StringVar(value="全部")
+        self.appearance_var = tk.StringVar(value="全部")
         self.part_var = tk.StringVar(value="整套")
         self.pending: list[tuple[ArtItem, ArtItem]] = []
         self._pending_expanded = False
@@ -502,7 +519,12 @@ class SwapTab(tk.Frame):
         elif type_ == CATEGORY_WEAPON:
             classes = ("风物志武器",)
         elif type_ == CATEGORY_MOUNT:
-            classes = ("战马",)
+            classes = ("全部",) + MOUNT_SUBCATEGORIES
+            if self.catalog and any(
+                    it.category == CATEGORY_MOUNT
+                    and it.subcategory not in MOUNT_SUBCATEGORIES
+                    for it in self.catalog.items):
+                classes += ("其他坐骑",)
         elif type_ == CATEGORY_ACCESSORY:
             classes = (SUB_CARD_ACCESSORY,)
         else:
@@ -525,6 +547,7 @@ class SwapTab(tk.Frame):
             self.sub_var.set(subs[0])
         self._update_part_visibility()
         self._update_gender_visibility()
+        self._update_appearance_visibility()
 
     def _update_part_visibility(self) -> None:
         """部件选择只对风物志服装显示；身份装/武器/坐骑没有这个选择。"""
@@ -551,23 +574,46 @@ class SwapTab(tk.Frame):
             return "body"
         return "all"
 
+    def _style_options(
+            self, src: ArtItem, dst: ArtItem
+    ) -> list[tuple[appearance.AppearanceStyle, str]]:
+        """返回当前换装可用的全部外观风格与摘要。
+
+        同一张卡可能解锁多套外观（例如盘龙腾焰弓同时有龙焰 / 墨渊），
+        不能只取第一套；先列当前物品，再列目标物品，按发现顺序去重。
+        """
+        res = self.catalog.res_dir if self.catalog else None
+        style_ids: list[str] = []
+        for key in (src.key, dst.key):
+            for style_id in appearance.style_options_for_item_key(key, res):
+                if style_id and style_id not in style_ids:
+                    style_ids.append(style_id)
+        result: list[tuple[appearance.AppearanceStyle, str]] = []
+        for style_id in style_ids:
+            style = appearance.get_style(style_id, res)
+            if style is None or (not style.effects and not style.action_count):
+                continue
+            summary = (f"{style.matched}/{style.total} 技能，"
+                       f"{style.action_count or style.effect_count} 个动作")
+            result.append((style, summary))
+        return result
+
     def _style_option(
             self, src: ArtItem, dst: ArtItem
     ) -> tuple[appearance.AppearanceStyle | None, str]:
-        """返回整套外观武技的 Style 与摘要文案；没有映射时返回 (None, "")。
+        """返回第一套外观风格与摘要；保留给旧调用点。"""
+        options = self._style_options(src, dst)
+        return options[0] if options else (None, "")
 
-        摘要（N/N 技能、N 个特效块）在特效选择窗口的第三列单独显示，
-        所以选项文案里不再重复，避免下拉框被长文本截断。
-        """
-        res = self.catalog.res_dir if self.catalog else None
-        style_id = (appearance.style_for_item_key(src.key, res)
-                    or appearance.style_for_item_key(dst.key, res))
-        style = appearance.get_style(style_id, res) if style_id else None
-        if style is None or not style.effects:
-            return None, ""
-        summary = (f"{style.matched}/{style.total} 技能，"
-                   f"{style.effect_count} 个特效块")
-        return style, summary
+    def _style_summary(self, src: ArtItem, dst: ArtItem) -> str:
+        """第三列摘要：多套外观时逐套列出名称与匹配数。"""
+        options = self._style_options(src, dst)
+        if not options:
+            return ""
+        if len(options) == 1:
+            return options[0][1]
+        return "；".join(f"{style.label}：{summary}"
+                        for style, summary in options)
 
     def _effect_options(self, src: ArtItem, dst: ArtItem) -> dict[str, str]:
         """按当前资源返回可用的特效处理方式（显示文案 -> 模式）。"""
@@ -579,30 +625,40 @@ class SwapTab(tk.Frame):
         if src.model_effect or dst.model_effect:
             options[swapper.EFFECT_MODE_PERSISTENT] = \
                 _EFFECT_MODE_LABELS[swapper.EFFECT_MODE_PERSISTENT]
-        style, _summary = self._style_option(src, dst)
-        if style is not None:
+        style_options = self._style_options(src, dst)
+        for style, _summary in style_options:
             label = f"整套外观武技：{style.label}"
             if style.matched < style.total:
                 label += "（部分匹配）"
             if not style.verified:
                 label += "（待验证）"
-            options[swapper.EFFECT_MODE_STYLE] = label
+            options[swapper.style_mode(style.style_id)] = label
         return options
 
     def _default_effect_mode(self, src: ArtItem, dst: ArtItem,
                              options: dict[str, str],
                              preferred: str = "") -> str:
-        if preferred and preferred in options:
-            return preferred
-        if src.key == dst.key and swapper.EFFECT_MODE_STYLE in options:
-            return swapper.EFFECT_MODE_STYLE
+        if preferred:
+            if preferred in options:
+                return preferred
+            # 旧记录只存了 "style"，映射到当前第一套外观。
+            if preferred == swapper.EFFECT_MODE_STYLE:
+                first_style = next(
+                    (mode for mode in options
+                     if swapper.is_style_mode(mode)), "")
+                if first_style:
+                    return first_style
+        first_style = next(
+            (mode for mode in options if swapper.is_style_mode(mode)), "")
+        if src.key == dst.key and first_style:
+            return first_style
         return swapper.EFFECT_MODE_CARD
 
     def _choose_effect_modes(self, pairs, preferred=None) -> list[str] | None:
         """应用前按资源实际能力弹出特效选择；没有可选特效时直接返回默认。"""
         options_list = [self._effect_options(src, dst) for src, dst in pairs]
-        # 第三列展示“N/N 技能，N 个特效块”；没有外观武技映射时显示占位文案。
-        summary_list = [self._style_option(src, dst)[1] for src, dst in pairs]
+        # 第三列展示“N/N 技能，N 个特效块”；多套外观时逐套列出。
+        summary_list = [self._style_summary(src, dst) for src, dst in pairs]
         defaults = []
         for index, (src, dst) in enumerate(pairs):
             preferred_mode = (preferred[index]
@@ -671,7 +727,7 @@ class SwapTab(tk.Frame):
         configure_columns(header)
         for col, text in ((0, "当前物品 → 目标外观"),
                           (1, "特效处理方式"),
-                          (2, "技能 / 特效块")):
+                          (2, "技能 / 外观")):
             tk.Label(header, text=text, bg=c["bg"], fg=c["muted"],
                      font=self.theme.font_small, anchor="w").grid(
                          row=0, column=col, sticky="w",
@@ -709,7 +765,8 @@ class SwapTab(tk.Frame):
             tk.Label(
                 row, text=summary or "无技能特效", bg=c["surface"],
                 fg=c["ink_soft"] if summary else c["muted"],
-                font=self.theme.font_small, anchor="w").grid(
+                font=self.theme.font_small, anchor="w", justify="left",
+                wraplength=px(180)).grid(
                     row=0, column=2, sticky="w",
                     padx=(0, px(10)), pady=px(8))
             choices.append((var, display_to_mode))
@@ -782,9 +839,22 @@ class SwapTab(tk.Frame):
         else:
             self.gender_frame.pack_forget()
 
+    def _update_appearance_visibility(self) -> None:
+        """外观武技筛选只对武器 / 饰品显示；其它类型隐藏且不参与过滤。"""
+        visible = self.type_var.get() in (CATEGORY_WEAPON, CATEGORY_ACCESSORY)
+        if visible:
+            if not self.appearance_frame.winfo_manager():
+                self.appearance_frame.pack(side="left", before=self.filter_info)
+        else:
+            self.appearance_frame.pack_forget()
+
+    def _on_appearance_change(self, _event=None) -> None:
+        self._apply_filters()
+
     def _on_type_change(self, _event=None) -> None:
         self.class_var.set("全部")
         self.sub_var.set("全部")
+        self.appearance_var.set("全部")
         self._refresh_filter_options()
         self._apply_filters()
 
@@ -797,8 +867,9 @@ class SwapTab(tk.Frame):
         self._apply_filters()
 
     def _filter_values(self) -> tuple[str | None, str | None,
-                                      str | None, str | None]:
-        """把三个下拉框翻译成 Catalog.filter 的参数。"""
+                                      str | None, str | None,
+                                      bool | None]:
+        """把筛选下拉框翻译成 Catalog.filter 的参数。"""
         type_ = self.type_var.get()
         cls = self.class_var.get()
         sub = self.sub_var.get()
@@ -817,12 +888,22 @@ class SwapTab(tk.Frame):
                 detail_type = sub
         elif type_ == CATEGORY_MOUNT:
             category = CATEGORY_MOUNT
+            if cls != "全部":
+                subcategory = cls
         elif type_ == CATEGORY_ACCESSORY:
             category = CATEGORY_ACCESSORY
             subcategory = SUB_CARD_ACCESSORY
             if sub != "全部":
                 detail_type = sub
-        return category, subcategory, identity_group, detail_type
+        has_appearance = None
+        if type_ in (CATEGORY_WEAPON, CATEGORY_ACCESSORY):
+            text = self.appearance_var.get()
+            if text == "有外观武技":
+                has_appearance = True
+            elif text == "无外观武技":
+                has_appearance = False
+        return category, subcategory, identity_group, detail_type, \
+            has_appearance
 
     def _apply_filters(self) -> None:
         # 性别只在对“服装”筛选时生效；切到武器/坐骑时显式解除，
@@ -852,6 +933,7 @@ class SwapTab(tk.Frame):
         self.type_var.set(self._type_label_for_item(item))
         self.class_var.set("全部")
         self.sub_var.set("全部")
+        self.appearance_var.set("全部")
         self._refresh_filter_options()
         self._apply_filters()
 
@@ -906,6 +988,7 @@ class SwapTab(tk.Frame):
         self.type_box.bind("<<ComboboxSelected>>", self._on_type_change)
         ToolTip(self.type_box,
                 "只替换同一类型：服装→服装、武器→武器、坐骑→坐骑、饰品→饰品。\n"
+                "坐骑内部再按战马 / 珍兽 / 机关 / 趣味分组，只允许同组替换。\n"
                 "“全部”选项会在后续“自由搭配”模式开放。")
 
         self.class_label = tk.Label(
@@ -926,6 +1009,23 @@ class SwapTab(tk.Frame):
             width=12, state="readonly", font=self.theme.font_small)
         self.sub_box.pack(side="left", padx=(0, px(12)))
         self.sub_box.bind("<<ComboboxSelected>>", self._on_sub_change)
+
+        # 外观武技筛选只对武器 / 饰品显示；服装和坐骑没有“外观武技书”概念。
+        self.appearance_frame = tk.Frame(filters, bg=c["surface"])
+        tk.Label(self.appearance_frame, text="外观武技", bg=c["surface"],
+                 fg=c["muted"], font=self.theme.font_small).pack(
+                     side="left", padx=(0, px(4)))
+        self.appearance_box = ttk.Combobox(
+            self.appearance_frame, textvariable=self.appearance_var,
+            values=("全部", "有外观武技", "无外观武技"), width=10,
+            state="readonly", font=self.theme.font_small)
+        self.appearance_box.pack(side="left", padx=(0, px(12)))
+        self.appearance_box.bind("<<ComboboxSelected>>",
+                                 self._on_appearance_change)
+        ToolTip(self.appearance_box,
+                "只对武器 / 饰品生效：按卡牌是否绑定外观武技风格筛选。\n"
+                "“有外观武技”包含龙焰 / 墨渊这类整套技能特效；\n"
+                "“无外观武技”只改模型或卡牌动作，不会替换整套武技特效。")
 
         self.filter_info = tk.Label(
             filters, text="身份装与风物志服装不能互转；武器需同类型；服装需同性别。",
@@ -2412,12 +2512,12 @@ class SwapTab(tk.Frame):
                 parent=self)
             return
         style_plans = [p for p in batch.plans
-                       if p.effect_mode == swapper.EFFECT_MODE_STYLE]
+                       if swapper.is_style_mode(p.effect_mode)]
         if style_plans and not any(p.effect_patches for p in style_plans):
             messagebox.showerror(
                 "外观特效无法应用",
-                "已选择整套外观武技，但没有在 actioneffect.xml 中匹配到"
-                "可替换的默认技能特效块。\n"
+                "已选择整套外观武技，但没有匹配到可覆盖的动作配置或"
+                "默认技能特效块。\n"
                 "请确认客户端版本或反馈具体技能名。",
                 parent=self)
             return
@@ -2452,8 +2552,8 @@ class SwapTab(tk.Frame):
             if plan.original is None or plan.target is None:
                 continue
             label = _EFFECT_MODE_LABELS.get(plan.effect_mode, plan.effect_mode)
-            if plan.effect_mode == swapper.EFFECT_MODE_STYLE and plan.style_label:
-                label += f"：{plan.style_label}"
+            if swapper.is_style_mode(plan.effect_mode) and plan.style_label:
+                label = f"{_EFFECT_MODE_LABELS[swapper.EFFECT_MODE_STYLE]}：{plan.style_label}"
             mode_lines.append(
                 f"  · {plan.original.label} → {plan.target.label}：{label}")
         if mode_lines:
@@ -2506,11 +2606,12 @@ class SwapTab(tk.Frame):
                 p.style_label or p.style_id for p in style_plans
                 if p.style_label or p.style_id))
             applied_effects = max(
-                (len(p.effect_patches[0].get("originals") or {})
+                (sum(len(patch.get("originals") or {})
+                     for patch in p.effect_patches)
                  for p in style_plans if p.effect_patches), default=0)
             detail += (f"\n整套外观武技：{style_labels}；本次共匹配 "
-                       f"{applied_effects} 个默认特效块"
-                       "（已经替换过的块会自动跳过）。\n"
+                       f"{applied_effects} 处特效块 / 动作配置"
+                       "（已经替换过的会自动跳过）。\n"
                        "替换只影响本机客户端，其他玩家 / NPC 使用同一招式时"
                        "也会看到新特效。")
             missing_style = [

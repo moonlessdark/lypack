@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -43,7 +44,7 @@ from .catalog import (
     parse_key_values,
     read_asset_bytes,
 )
-from . import aliasplan, appearance, backupmeta, iniedit, overlay, transaction
+from . import aliasplan, appearance, backupmeta, iniedit, overlay, styleplan, transaction
 from .backup import ensure_original, original_path
 from .effectplan import (
     ACTION_EFFECT_PATH,
@@ -57,6 +58,7 @@ from .respaths import (
     decode_text,
     find_asset_exact,
     norm_rel,
+    encode_text_like,
     read_asset,
 )
 
@@ -67,11 +69,39 @@ from .respaths import (
 EFFECT_MODE_CARD = "card"
 EFFECT_MODE_PERSISTENT = "persistent"
 EFFECT_MODE_STYLE = "style"
+STYLE_MODE_PREFIX = "style:"
+
+
+def is_style_mode(mode: str) -> bool:
+    """是否整套外观武技模式；``style`` 兼容旧记录，``style:<ID>`` 指定风格。"""
+    mode = (mode or "").strip()
+    return mode == EFFECT_MODE_STYLE or mode.startswith(STYLE_MODE_PREFIX)
+
+
+def style_id_from_mode(mode: str) -> str:
+    """从 ``style:<ID>`` 取出风格 ID；旧 ``style`` 返回空串。"""
+    mode = (mode or "").strip()
+    if mode.startswith(STYLE_MODE_PREFIX):
+        return mode[len(STYLE_MODE_PREFIX):].strip()
+    return ""
+
+
+def style_mode(style_id: str) -> str:
+    """生成指定风格的特效模式字符串。"""
+    style_id = (style_id or "").strip()
+    return f"{STYLE_MODE_PREFIX}{style_id}" if style_id else EFFECT_MODE_STYLE
 
 MODE_FILE = "file"
 MODE_ALIAS = "alias"
 MODE_OVERLAY = overlay.MODE
 DEFAULT_WRITE_MODE = MODE_OVERLAY
+
+# 整套外观武技会改写这些共享文件；同一批里同一风格可以合并，不同风格要分次。
+STYLE_EFFECT_PATHS = {
+    norm_rel(ACTION_EFFECT_PATH),
+    norm_rel(appearance.SKILL_ACTION_LIST_PATH),
+    norm_rel(appearance.SKILL_REPLACE_ACTION_PATH),
+}
 
 
 class SwapError(Exception):
@@ -138,23 +168,30 @@ class BatchPlan:
 
 
 def merge_style_patches(plan: SwapPlan, old_patches: list[dict]) -> None:
-    """把同一风格旧记录里的原始块并入新计划。
+    """把同一风格旧记录里的原始块 / 原始行并入新计划。
 
     风格第一次应用时可能只认识部分技能块；后续补充映射后再次应用，新计划
     只会看到“还没替换过”的块。合并旧记录后，新记录才能完整回滚整套风格。
     """
     if not plan.style_id or not plan.effect_patches or not old_patches:
         return
-    current = plan.effect_patches[0]
-    originals = dict(current.get("originals") or {})
-    for patch in old_patches:
-        if not isinstance(patch, dict):
+    by_path = {norm_rel(str(patch.get("path", ""))): patch
+               for patch in plan.effect_patches
+               if isinstance(patch, dict) and patch.get("path")}
+    for old in old_patches:
+        if not isinstance(old, dict):
             continue
-        if str(patch.get("style", "")) != plan.style_id:
+        if str(old.get("style", "")) != plan.style_id:
             continue
-        for name, block in (patch.get("originals") or {}).items():
+        current = by_path.get(norm_rel(str(old.get("path", ""))))
+        if current is None:
+            continue
+        originals = dict(current.get("originals") or {})
+        for name, block in (old.get("originals") or {}).items():
             originals.setdefault(str(name), str(block))
-    current["originals"] = originals
+        current["originals"] = originals
+        if not current.get("original_sha1") and old.get("original_sha1"):
+            current["original_sha1"] = str(old.get("original_sha1"))
 
 
 def _pick_gender(original: ArtItem, target: ArtItem,
@@ -249,7 +286,7 @@ def validate_pair(original: ArtItem, target: ArtItem,
     规则来自实测数据：
     - 身份装是整身模型（Suit），风物志服装是衣/帽/裤/鞋分部件，两者不能互转；
     - 风物志武器必须同 ItemType（单剑不能换成双剑）；
-    - 坐骑只开放战马，战马之间可以互换；
+    - 坐骑按战马 / 珍兽 / 机关 / 趣味分组，只允许同组互换；
     - 服装必须支持当前选择的性别。
     """
     if original.category != target.category:
@@ -271,7 +308,11 @@ def validate_pair(original: ArtItem, target: ArtItem,
             return f"武器类型不同：{left} 不能替换 {right}。"
     elif original.category == CATEGORY_MOUNT:
         if original.subcategory != target.subcategory:
-            return "坐骑只支持战马之间替换。"
+            left = original.subcategory or "未分类"
+            right = target.subcategory or "未分类"
+            return (f"坐骑分类不同：{left} 不能替换 {right}。\n"
+                    "战马 / 珍兽 / 机关 / 趣味请分别替换；"
+                    "跨分类的骨骼、动作和部件命名可能不匹配。")
     elif original.category == CATEGORY_ACCESSORY:
         if original.subcategory != target.subcategory:
             return "饰品只支持风物志饰品之间替换。"
@@ -335,13 +376,16 @@ def _plan_effects(catalog: Catalog, original: ArtItem, target: ArtItem,
     res = catalog.res_dir
     plan = _EffectPlan()
     style: appearance.AppearanceStyle | None = None
-    if effect_mode == EFFECT_MODE_STYLE:
-        plan.style_id = (appearance.style_for_item_key(original.key, res)
+    if is_style_mode(effect_mode):
+        requested_style = style_id_from_mode(effect_mode)
+        plan.style_id = (requested_style
+                         or appearance.style_for_item_key(original.key, res)
                          or appearance.style_for_item_key(target.key, res))
         if plan.style_id:
             style = appearance.get_style(plan.style_id, res)
             plan.style_label = appearance.style_label(plan.style_id, res)
-        if not plan.style_id or style is None or not style.effects:
+        if (not plan.style_id or style is None
+                or (not style.effects and not style.action_count)):
             plan.unresolved.append(
                 f"「{original.label} → {target.label}」没有已知外观武技映射，"
                 "无法应用“整套外观武技”。")
@@ -350,36 +394,64 @@ def _plan_effects(catalog: Catalog, original: ArtItem, target: ArtItem,
     # - “常驻饰品”刻意跳过，只保留模型自带 EffectModel；
     # - “整套外观武技”替换默认技能特效，不复制 card<ID>；
     # - 其它模式沿用卡牌动作特效的复制/清理。
-    if effect_mode == EFFECT_MODE_STYLE and style is not None:
-        hit = find_asset_exact(res, ACTION_EFFECT_PATH)
-        if hit is None:
-            plan.unresolved.append(
-                f"资源包中找不到 {ACTION_EFFECT_PATH}，无法应用整套外观武技。")
-        else:
-            data = read_asset(res, ACTION_EFFECT_PATH)
-            if data is None:
+    if is_style_mode(effect_mode) and style is not None:
+        # 优先改动作表：它直接决定客户端加载 CS_/wuji_/hj_ 还是 fwz_* 的
+        # 完整动作段落，连变招、蓄力、爆气子特效一起覆盖。
+        action_payloads, action_patches, action_unresolved = \
+            styleplan.apply_style_actions(
+                res, plan.style_id, style.logicals, style.effect_prefix)
+        plan.unresolved.extend(action_unresolved)
+
+        changed_any = False
+        for path, payload in action_payloads.items():
+            action_hit = find_asset_exact(res, path)
+            if action_hit is None:
                 plan.unresolved.append(
-                    f"无法读取 {ACTION_EFFECT_PATH}，无法应用整套外观武技。")
+                    f"资源包中找不到 {path}，动作覆盖没有写入。")
+                continue
+            changed_any = True
+            plan.replacements.append((path, f"style:{plan.style_id}"))
+            plan.payloads[norm_rel(path)] = payload
+            action_pkg = Path(action_hit[0])
+            if action_pkg not in plan.packages:
+                plan.packages.append(action_pkg)
+        plan.effect_patches.extend(action_patches)
+
+        # 动作表不可用时退回旧方案：只把默认 EffectItem 的内容替换成外观块。
+        if not action_payloads:
+            hit = find_asset_exact(res, ACTION_EFFECT_PATH)
+            if hit is None:
+                plan.unresolved.append(
+                    f"资源包中找不到 {ACTION_EFFECT_PATH}，无法应用整套外观武技。")
             else:
-                text, changed, originals = apply_style_effects(
-                    decode_text(data), plan.style_id, style=style)
-                if changed:
-                    effect_pkg = Path(hit[0])
-                    plan.replacements.append(
-                        (ACTION_EFFECT_PATH, f"style:{plan.style_id}"))
-                    plan.payloads[norm_rel(ACTION_EFFECT_PATH)] = \
-                        text.encode("utf-8")
-                    if effect_pkg not in plan.packages:
-                        plan.packages.append(effect_pkg)
-                    plan.effect_patches.append({
-                        "path": ACTION_EFFECT_PATH,
-                        "style": plan.style_id,
-                        "originals": originals,
-                    })
-                else:
+                data = read_asset(res, ACTION_EFFECT_PATH)
+                if data is None:
                     plan.unresolved.append(
-                        f"外观武技「{plan.style_label or plan.style_id}」"
-                        "没有可替换的默认特效块。")
+                        f"无法读取 {ACTION_EFFECT_PATH}，无法应用整套外观武技。")
+                else:
+                    original_text = decode_text(data)
+                    text, changed, originals = apply_style_effects(
+                        original_text, plan.style_id, style=style)
+                    if changed:
+                        changed_any = True
+                        effect_pkg = Path(hit[0])
+                        plan.replacements.append(
+                            (ACTION_EFFECT_PATH, f"style:{plan.style_id}"))
+                        plan.payloads[norm_rel(ACTION_EFFECT_PATH)] = \
+                            encode_text_like(data, text)
+                        if effect_pkg not in plan.packages:
+                            plan.packages.append(effect_pkg)
+                        plan.effect_patches.append({
+                            "path": ACTION_EFFECT_PATH,
+                            "style": plan.style_id,
+                            "originals": originals,
+                            "original_sha1": hashlib.sha1(data).hexdigest(),
+                        })
+
+        if not changed_any:
+            plan.unresolved.append(
+                f"外观武技「{plan.style_label or plan.style_id}」"
+                "没有可替换的默认特效块或动作配置。")
     elif effect_mode != EFFECT_MODE_PERSISTENT:
         effect = _plan_action_effect(res, original, target)
         if effect is not None:
@@ -398,12 +470,13 @@ def plan_swap(catalog: Catalog, original: ArtItem, target: ArtItem,
               effect_mode: str = EFFECT_MODE_CARD) -> SwapPlan:
     """计算把 original 的外观替换为 target 所需的条目映射。
 
-    ``effect_mode`` 只影响动作特效（``actioneffect.xml``）：
+    ``effect_mode`` 只影响动作特效（``actioneffect.xml`` / 技能动作表）：
     - ``card``：保持旧行为，把 ``card<来源ID>`` 复制成 ``card<目标ID>``；
       需要游戏内启用对应外观武技才会播放。
     - ``persistent``：不改动作特效，只保留模型自带的 ``EffectModel``；
       穿上饰品就会显示，不依赖武技书，但特效常驻、不跟战斗动作走。
-    - ``style``：把整套外观武技的默认技能特效替换成外观特效；
+    - ``style``：使用当前物品自动发现的外观风格，把整套默认技能特效替换成
+      外观特效；``style:<风格ID>`` 可指定同一张卡上的某一套外观。
       不复制 ``card<ID>``，仅本机客户端可见。
     """
     res = catalog.res_dir
@@ -608,9 +681,14 @@ def plan_batch(
         fallback_reason = ""
         if alias_ctx is not None and original.key != target.key:
             if not _alias_supported(original, target):
-                fallback_reason = (
-                    "风物志服装只改客户端 card.ini 不影响游戏内外观，"
-                    "因此改用文件替换")
+                if original.category == CATEGORY_MOUNT:
+                    fallback_reason = (
+                        "普通坐骑的运行时模型入口是 ini\\npc，"
+                        "因此改用文件替换")
+                else:
+                    fallback_reason = (
+                        "风物志服装只改客户端 card.ini 不影响游戏内外观，"
+                        "因此改用文件替换")
             else:
                 genders = _alias_genders(original, target, gender)
                 scope = _alias_scope(original, target, part_scope)
@@ -669,10 +747,10 @@ def plan_batch(
                     break
                 claims[dst_key] = src_key
                 owner = owners.get(dst_key)
-                # 动作特效是整张 actioneffect.xml：同一批多项都基于同一份原文件
-                # 生成新内容，最后只会保留一份。强制分次应用，避免静默丢特效。
-                # 例外：同一套外观武技的多次应用生成的是同一份内容，可以放到一批里。
-                if dst_key == norm_rel(ACTION_EFFECT_PATH) and owner is not None:
+                # 动作特效是共享文件（actioneffect / 技能动作表）：同一批多项
+                # 都基于同一份原文件生成新内容，最后只会保留一份。强制分次应用，
+                # 避免静默丢特效。例外：同一套外观武技生成的是同一份内容。
+                if dst_key in STYLE_EFFECT_PATHS and owner is not None:
                     same_style = (src_key.startswith("style:")
                                   and src_key == owner[1])
                     if not same_style:
@@ -1164,6 +1242,10 @@ def validate_res_dir(res_dir: str | Path) -> tuple[list[str], list[str]]:
                     warnings.append(
                         f"未找到可选数据文件 {internal}；"
                         "身份装分组名将使用内置兜底。")
+                elif key in ("new_ride", "show_ride"):
+                    warnings.append(
+                        f"未找到可选数据文件 {internal}；"
+                        "普通坐骑（鹿 / 牛 / 骆驼等）不会出现在列表中。")
                 else:
                     warnings.append(
                         f"未找到可选数据文件 {internal}；"

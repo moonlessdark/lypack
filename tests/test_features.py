@@ -21,7 +21,8 @@ os.environ["LYPACK_CACHE_DIR"] = _CACHE_TMP
 os.environ["LYPACK_META_DIR"] = _META_TMP
 
 from ly.core import (aliasplan, appearance, backup, backupmeta, effectplan,
-                     iniedit, overlay, recover, swapper, transaction)  # noqa: E402
+                     iniedit, overlay, recover, styleplan, swapper,
+                     transaction)  # noqa: E402
 from ly.core import catalog as catalog_mod  # noqa: E402
 from ly.core.config import Config  # noqa: E402
 from ly.core.dds import decode_dds  # noqa: E402
@@ -1137,7 +1138,8 @@ def test_swap_filters() -> None:
     sword = swapper.ArtItem(
         key="w1", name="单剑", category="武器",
         subcategory="风物志·武器", detail_type="单剑",
-        male_model="sword_w1", female_model="sword_w1")
+        male_model="sword_w1", female_model="sword_w1",
+        appearance_style="2006", appearance_style_label="演示外观")
     dual = swapper.ArtItem(
         key="w2", name="双剑", category="武器",
         subcategory="风物志·武器", detail_type="双剑",
@@ -1182,6 +1184,10 @@ def test_swap_filters() -> None:
     assert [it.key for it in got] == ["m1"]
     got = cat.filter("", category="武器", detail_type="单剑")
     assert [it.key for it in got] == ["w1"]
+    got = cat.filter("", category="武器", has_appearance=True)
+    assert [it.key for it in got] == ["w1"]
+    got = cat.filter("", category="武器", has_appearance=False)
+    assert [it.key for it in got] == ["w2"]
     got = cat.filter("", category="坐骑")
     assert [it.key for it in got] == ["h1"]
 
@@ -1189,6 +1195,135 @@ def test_swap_filters() -> None:
     batch = swapper.plan_batch(cat, [(sword, dual)])
     assert batch.conflicts and "武器类型" in batch.conflicts[0]
     print("swap filters OK")
+
+
+def test_ride_mounts() -> None:
+    """普通坐骑（鹿等）按 show_ride 四组接入，并展开 body + bridge 部件。"""
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        write_package(res / "share.package", [
+            WriteEntry(r"res\share\ride\new_ride.ini", (
+                "[9564]\r\nMountName=new_ride_deer_0102\r\n"
+                "[9566]\r\nMountName=new_ride_sika_0201\r\n"
+                "[9504]\r\nMountName=new_mount_2_001qd\r\n"
+                "[9568]\r\nMountName=new_ride_wheelchair_0101\r\n"
+            ).encode("gbk")),
+            WriteEntry(r"res\share\ride\show_ride.ini", (
+                "[mount_list]\r\n"
+                "mg_horse=9504\r\n"
+                "mg_rare_beast=9564,9566\r\n"
+                "mg_machine=\r\n"
+                "mg_funny=9568\r\n"
+            ).encode("gbk")),
+            WriteEntry(r"res\share\rule\card.ini", (
+                "[9001]\r\nMainType=3\r\nSubType=5\r\nItemType=200\r\n"
+                "Name=测试战马\r\n"
+                "MaleModelData=Mount,npc\\ride_cardhorse\r\n"
+                "FemaleModelData=Mount,npc\\ride_cardhorse\r\n"
+            ).encode("gbk")),
+            WriteEntry(r"res\share\item\itemartstatic.ini", (
+                "[9564]\r\nMaleModel=npc\\ride_deer_0101\r\n"
+                "FemaleModel=npc\\ride_deer_0101\r\n"
+                "Photo=icon\\prop\\hride_deer_01.png\r\n"
+                "[9566]\r\nMaleModel=npc\\ride_sika_0201\r\n"
+                "FemaleModel=npc\\ride_sika_0201\r\n"
+                "Photo=icon\\prop\\hride_sika_02.png\r\n"
+                "[9504]\r\nMaleModel=npc\\ride_horse_0101\r\n"
+                "FemaleModel=npc\\ride_horse_0101\r\n"
+                "Photo=icon\\prop\\hprop0101.png\r\n"
+                "[9568]\r\nMaleModel=npc\\ride_wheelchair_0101\r\n"
+                "FemaleModel=npc\\ride_wheelchair_0101\r\n"
+                "Photo=icon\\prop\\hride_wheel_01.png\r\n"
+            ).encode("gbk")),
+            WriteEntry(r"res\text\chineses\stringname.idres", (
+                "ride_deer_0102=玉光雪鹿\r\n"
+                "ride_sika_0201=羁侠鹿\r\n"
+                "mount_2_001qd=马哨【老马】\r\n"
+                "ride_wheelchair_0101=玄机仙轮\r\n"
+            ).encode("utf-8")),
+            WriteEntry(r"res\gui\special\card\9001.png", b"CARD-9001"),
+        ])
+        write_package(res / "ini.package", [
+            WriteEntry(r"res\ini\npc\ride_deer_0101.ini", (
+                "[root]\r\n"
+                "horse=obj\\mount\\ride_deer_0101\\ride_deer_0101.xmod\r\n"
+                "bridge=obj\\mount\\ride_deer_0101\\ride_deer_0101_2.xmod\r\n"
+            ).encode("gbk")),
+            WriteEntry(r"res\ini\npc\ride_sika_0201.ini", (
+                "[root]\r\n"
+                "horse=obj\\mount\\ride_sika_0201\\ride_sika_0201.xmod\r\n"
+                "bridge=obj\\mount\\ride_sika_0201\\ride_sika_0201_2.xmod\r\n"
+            ).encode("gbk")),
+            WriteEntry(r"res\ini\npc\ride_horse_0101.ini", (
+                "[root]\r\n"
+                "horse=obj\\mount\\ride_horse_0101\\ride_horse_0101.xmod\r\n"
+                "bridge=obj\\mount\\ride_horse_0101\\ride_horse_0101_02.xmod\r\n"
+            ).encode("gbk")),
+            WriteEntry(r"res\ini\npc\ride_wheelchair_0101.ini", (
+                "[root]\r\n"
+                "horse=obj\\mount\\ride_wheelchair_0101\\ride_wheelchair_0101.xmod\r\n"
+            ).encode("gbk")),
+            WriteEntry(r"res\ini\npc\ride_cardhorse.ini", (
+                "[root]\r\n"
+                "horse=obj\\mount\\ride_cardhorse\\ride_cardhorse.xmod\r\n"
+                "bridge=obj\\mount\\ride_cardhorse\\ride_cardhorse_02.xmod\r\n"
+            ).encode("gbk")),
+        ])
+        obj_entries = []
+        for dir_name, stem, bridge in (
+                ("ride_deer_0101", "ride_deer_0101", "ride_deer_0101_2"),
+                ("ride_sika_0201", "ride_sika_0201", "ride_sika_0201_2"),
+                ("ride_horse_0101", "ride_horse_0101", "ride_horse_0101_02"),
+                ("ride_wheelchair_0101", "ride_wheelchair_0101", None),
+                ("ride_cardhorse", "ride_cardhorse", "ride_cardhorse_02")):
+            obj_entries.append(WriteEntry(
+                rf"res\obj\mount\{dir_name}\{stem}.xmod", (stem + "-BODY").encode()))
+            obj_entries.append(WriteEntry(
+                rf"res\obj\mount\{dir_name}\{stem}_d.dds", b"TEX-D"))
+            if bridge:
+                obj_entries.append(WriteEntry(
+                    rf"res\obj\mount\{dir_name}\{bridge}.xmod", (bridge + "-BRIDGE").encode()))
+        write_package(res / "obj_other.package", obj_entries)
+        clear_asset_index(res)
+
+        cat = swapper.load_catalog(res)
+        by_key = {it.key: it for it in cat.items}
+        deer = by_key["ride:9564"]
+        sika = by_key["ride:9566"]
+        horse = by_key["ride:9504"]
+        wheel = by_key["ride:9568"]
+        card = by_key["card:9001"]
+
+        assert deer.category == "坐骑"
+        assert deer.subcategory == "珍兽", deer.subcategory
+        assert deer.name == "玉光雪鹿", deer.name
+        assert [p.kind for p in deer.parts] == ["body", "bridge"]
+        assert deer.parts[0].male.endswith(r"ride_deer_0101.xmod")
+        assert deer.parts[1].male.endswith(r"ride_deer_0101_2.xmod")
+
+        assert horse.subcategory == "战马"
+        assert horse.name == "老马", horse.name
+        assert wheel.subcategory == "趣味"
+        assert wheel.name == "玄机仙轮", wheel.name
+        assert card.subcategory == "战马"
+        assert [p.kind for p in card.parts] == ["body", "bridge"]
+
+        got = cat.filter("", category="坐骑", subcategory="珍兽")
+        assert {it.key for it in got} == {"ride:9564", "ride:9566"}
+        assert swapper.validate_pair(deer, sika) == ""
+        cross = swapper.validate_pair(deer, horse)
+        assert "坐骑分类不同" in cross, cross
+
+        batch = swapper.plan_batch(cat, [(deer, sika)])
+        assert not batch.conflicts, batch.conflicts
+        assert batch.plans
+        replacements = {dst for dst, _src in batch.plans[0].replacements}
+        assert r"res\obj\mount\ride_deer_0101\ride_deer_0101.xmod" in replacements
+        assert r"res\obj\mount\ride_deer_0101\ride_deer_0101_2.xmod" in replacements
+        assert batch.plans[0].package.name == "obj_other.package"
+        clear_asset_index(res)
+        print("ride mounts OK")
 
 
 def test_card_icon() -> None:
@@ -1587,6 +1722,90 @@ def test_style_sword_2021() -> None:
     print("style sword 2021 OK")
 
 
+def test_style_action_override() -> None:
+    """外观武技要把默认动作和变招一起改到 fwz_* 动作段落。"""
+    zhaoshi = (
+        "[CS_test01]\n"
+        "1=jb_1h_01;0;20;-1;-1;1\n"
+        "\n[CS_test07]\n"
+        "1=jb_1h_07;0;20;-1;-1;1\n"
+        "\n[fwz_CS_test01]\n"
+        "1=jb_1h_01;0;20;-1;-1;1\n"
+        "\n[fwz_CS_test07]\n"
+        "1=jb_1h_07;0;20;-1,-1;1\n"
+    )
+    action_list = (
+        "[action_list]\n"
+        "CS_test01=skill_actionshow,CS_test01;"
+        "wuji_CS_test_actionshow,wuji_CS_test01;"
+        "fwz_CS_test_actionshow,fwz_CS_test01\n"
+        "CS_test07=skill_actionshow,CS_test07;"
+        "wuji_CS_test_actionshow,wuji_CS_test07\n"
+    )
+    replace_action = (
+        "[100]\n"
+        "1=202770,fwz_CS_test01;121973,wuji_CS_test01\n"
+        "[101]\n"
+        "2=202770,fwz_CS_test07\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        write_package(res / "ini.package", [
+            WriteEntry(appearance.ZHAOSHI_PLAYER_PATH,
+                       zhaoshi.encode("gb18030"))])
+        write_package(res / "share.package", [
+            WriteEntry(appearance.SKILL_ACTION_LIST_PATH,
+                       action_list.encode("gb18030")),
+            WriteEntry(appearance.SKILL_REPLACE_ACTION_PATH,
+                       replace_action.encode("gb18030"))])
+        clear_asset_index(res)
+
+        payloads, patches, unresolved = styleplan.apply_style_actions(
+            res, "2016", ("CS_test01", "CS_test07"), "fwz_")
+        assert not unresolved, unresolved
+        assert set(payloads) == {
+            appearance.SKILL_ACTION_LIST_PATH,
+            appearance.SKILL_REPLACE_ACTION_PATH}
+
+        new_actions = decode_text(payloads[appearance.SKILL_ACTION_LIST_PATH])
+        assert "skill_actionshow,fwz_CS_test01" in new_actions
+        assert "wuji_CS_test_actionshow,fwz_CS_test01" in new_actions
+        assert "skill_actionshow,fwz_CS_test07" in new_actions
+
+        new_replace = decode_text(
+            payloads[appearance.SKILL_REPLACE_ACTION_PATH])
+        assert "1=202770,fwz_CS_test01;121973,fwz_CS_test01" in new_replace
+        assert "2=202770,fwz_CS_test07" in new_replace
+
+        # 只回滚实际改到的行，不整文件覆盖。
+        patch = next(item for item in patches
+                     if item["path"] == appearance.SKILL_ACTION_LIST_PATH)
+        reverted, changed = effectplan.revert_style_patch(
+            new_actions, patch)
+        assert changed and reverted == action_list
+
+        # 变体层级：wuji / hj 优先保留到外观同名动作。
+        available = {
+            "fwz_CS_test05", "fwz_wuji_CS_test05",
+            "fwz_hj_CS_test05", "fwz_wuji_hj_CS_test05",
+        }
+        assert styleplan._target_action(
+            "CS_test05", "fwz_", ("CS_test05",), available) == \
+            "fwz_CS_test05"
+        assert styleplan._target_action(
+            "wuji_CS_test05", "fwz_", ("CS_test05",), available) == \
+            "fwz_wuji_CS_test05"
+        assert styleplan._target_action(
+            "hj_CS_test05", "fwz_", ("CS_test05",), available) == \
+            "fwz_hj_CS_test05"
+        assert styleplan._target_action(
+            "wuji_hj_CS_test05", "fwz_", ("CS_test05",), available) == \
+            "fwz_wuji_hj_CS_test05"
+        clear_asset_index(res)
+    print("style action override OK")
+
+
 def test_merge_style_patches() -> None:
     """补充映射后再次应用时，应把旧记录里的原始块并进新记录。"""
     plan = swapper.SwapPlan(
@@ -1616,8 +1835,8 @@ def test_dynamic_style_discovery() -> None:
     """wuji.ini + actioneffect.xml 应能自动发现未内置的外观风格。"""
     wuji = (
         "[wuji_skill_waiguan]\r\n"
-        "CS_demo_abc01=9999\r\n"
-        "CS_demo_abc02=9999\r\n"
+        "CS_demo_abc01=9999,9998\r\n"
+        "CS_demo_abc02=9999,9998\r\n"
     )
     effects = (
         "<Effect>\r\n"
@@ -1631,13 +1850,20 @@ def test_dynamic_style_discovery() -> None:
         "[book_fwz_demo9999]\r\n"
         "WuJiIndex=9999\r\n"
         "UseCondition=1\r\n"
+        "\r\n"
+        "[book_fwz_demo9998]\r\n"
+        "WuJiIndex=9998\r\n"
+        "UseCondition=1\r\n"
     )
     conditions = (
         "[1]\r\n"
         "Name=CardRec\r\n"
         "Para1=123\r\n"
     )
-    strings = "book_fwz_demo9999=演示风格\r\n"
+    strings = (
+        "book_fwz_demo9999=演示风格一\r\n"
+        "book_fwz_demo9998=演示风格二\r\n"
+    )
     with tempfile.TemporaryDirectory() as td:
         res = Path(td) / "res"
         res.mkdir()
@@ -1653,10 +1879,18 @@ def test_dynamic_style_discovery() -> None:
         styles = appearance.styles_for_res(res)
         style = styles.get("9999")
         assert style is not None
-        assert style.label == "演示风格"
+        assert style.label == "演示风格一"
         assert not style.verified
         assert (style.matched, style.total, style.effect_count) == (2, 2, 2)
+        assert "9998" in styles
+        assert styles["9998"].label == "演示风格二"
         assert appearance.style_for_item_key("card:123", res) == "9999"
+        assert appearance.style_options_for_item_key("card:123", res) == [
+            "9999", "9998"]
+        assert swapper.is_style_mode("style:9998")
+        assert swapper.style_id_from_mode("style:9998") == "9998"
+        assert swapper.style_mode("9998") == "style:9998"
+        assert not swapper.is_style_mode(swapper.EFFECT_MODE_CARD)
         clear_asset_index(res)
     print("dynamic style discovery OK")
 
@@ -1699,6 +1933,81 @@ def test_appearance_card_resolver() -> None:
         assert appearance.style_for_item_key("card:1689", res) == "2021"
         clear_asset_index(res)
     print("appearance card resolver OK")
+
+
+def test_appearance_card_filter() -> None:
+    """外观书优先按 desc2 的卡牌名绑定，并过滤只有通用动作的武器卡。"""
+    tool = (
+        "[book_fwz_A]\r\n"
+        "WuJiIndex=9001\r\n"
+        "UseCondition=c1\r\n"
+        "\r\n"
+        "[book_fwz_B]\r\n"
+        "WuJiIndex=9002\r\n"
+        "UseCondition=c2\r\n"
+        "\r\n"
+        "[book_fwz_C]\r\n"
+        "WuJiIndex=9003\r\n"
+        "UseCondition=c3\r\n"
+        "\r\n"
+        "[book_fwz_D]\r\n"
+        "WuJiIndex=9004\r\n"
+        "UseCondition=c4\r\n"
+    )
+    conditions = (
+        "[c1]\r\nName=CardRec\r\nPara1=777\r\n"
+        "[c2]\r\nName=CardRec\r\nPara1=778\r\n"
+        "[c3]\r\nName=CardRec\r\nPara1=779\r\n"
+        "[c4]\r\nName=CardRec\r\nPara1=780\r\n"
+    )
+    cards = (
+        "[777]\r\nMainType=1\r\nMainSkillID=fwz_weapon_777\r\nName=专属外观\r\n"
+        "[778]\r\nMainType=1\r\nMainSkillID=fwz_weapon_daojian\r\nName=通用武器\r\n"
+        "[779]\r\nMainType=5\r\nSubType=2\r\nName=饰品外观\r\n"
+        "[780]\r\nMainType=5\r\nSubType=2\r\nName=前置饰品\r\n"
+        "[781]\r\nMainType=5\r\nSubType=2\r\nName=正确卡牌\r\n"
+    )
+    strings = (
+        "card_item_777=专属外观\r\n"
+        "card_item_778=通用武器\r\n"
+        "card_item_779=饰品外观\r\n"
+        "card_item_780=前置饰品\r\n"
+        "card_item_781=正确卡牌\r\n"
+        "card_item_10777=前置饰品\r\n"
+    )
+    desc = (
+        "desc_fwz_A9001=解锁风物志卡牌【专属外观】后领取\r\n"
+        "desc_fwz_B9002=解锁风物志卡牌【通用武器】后领取\r\n"
+        "desc_fwz_C9003=解锁风物志卡牌【饰品外观】后领取\r\n"
+        "desc_fwz_D9004=解锁风物志卡牌【正确卡牌】后领取\r\n"
+    )
+    effects = (
+        "<Effect>\r\n"
+        '<EffectItem Name="fwz_weapon_777a"></EffectItem>\r\n'
+        '<EffectItem Name="light_move_541"></EffectItem>\r\n'
+        "</Effect>\r\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        write_package(res / "share.package", [
+            WriteEntry(appearance.TOOL_ITEM_PATH, tool.encode("gbk")),
+            WriteEntry(appearance.CONDITION_PATH, conditions.encode("gbk")),
+            WriteEntry(appearance.CARD_PATH, cards.encode("gbk")),
+            WriteEntry(appearance.STRINGNAME_PATH, strings.encode("utf-8")),
+            WriteEntry(appearance.DESC2_PATH, desc.encode("utf-8")),
+            WriteEntry(r"res\ini\effect\effectcontent\actioneffect.xml",
+                       effects.encode("utf-8")),
+        ])
+        clear_asset_index(res)
+        mapping = appearance.discovered_item_styles(res)
+        assert mapping.get("card:777") == "9001"       # 武器有专属特效
+        assert "card:778" not in mapping               # 只有通用刀剑动作
+        assert mapping.get("card:779") == "9003"       # 饰品没有 MainSkillID
+        assert mapping.get("card:781") == "9004"       # desc2 优先于 UseCondition
+        assert "card:780" not in mapping
+        clear_asset_index(res)
+    print("appearance card filter OK")
 
 
 def test_waist_effect_swap() -> None:
@@ -2338,6 +2647,7 @@ def main() -> None:
     test_restore_package_scope()
     test_restore_blocks_stale()
     test_swap_filters()
+    test_ride_mounts()
     test_card_icon()
     test_missing_model_items()
     test_day_limited_removed()
@@ -2346,9 +2656,11 @@ def main() -> None:
     test_card_effect_xml()
     test_style_effect_xml()
     test_style_sword_2021()
+    test_style_action_override()
     test_merge_style_patches()
     test_dynamic_style_discovery()
     test_appearance_card_resolver()
+    test_appearance_card_filter()
     test_waist_effect_swap()
     test_identity_whitelist()
     test_identity_grouping()

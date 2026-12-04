@@ -103,6 +103,48 @@ def revert_style_effects(
     return text, changed
 
 
+def ini_line_key(section: str, key: str) -> str:
+    """动作表补丁的行键：``段名|键``，统一小写。"""
+    return f"{str(section).strip().lower()}|{str(key).strip().lower()}"
+
+
+def revert_style_lines(
+    text: str, originals: dict[str, str]
+) -> tuple[str, bool]:
+    """按记录里的原始行回滚 ini，只动这些 ``段名|键``。"""
+    if not originals:
+        return text, False
+
+    lines = text.splitlines(keepends=True)
+    section = ""
+    changed = False
+    for index, raw in enumerate(lines):
+        line = raw.rstrip("\r\n")
+        stripped = line.strip().lstrip("\ufeff")
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1].strip()
+            continue
+        if (not stripped or stripped.startswith((";", "#", "//"))
+                or "=" not in line):
+            continue
+        key = line.partition("=")[0].strip()
+        original = originals.get(ini_line_key(section, key))
+        if original is None or line == original:
+            continue
+        lines[index] = original + raw[len(line):]
+        changed = True
+    return "".join(lines), changed
+
+
+def revert_style_patch(text: str, patch: dict) -> tuple[str, bool]:
+    """按补丁路径分派：XML 回滚特效块，ini 回滚整行。"""
+    path = str(patch.get("path", "")).lower()
+    originals = patch.get("originals") or {}
+    if path.endswith(".xml"):
+        return revert_style_effects(text, originals)
+    return revert_style_lines(text, originals)
+
+
 def parse_card_effect_models(text: str) -> dict[str, list[str]]:
     """返回 ``卡牌段号 -> 特效模型名列表``，用于目录显示。"""
     result: dict[str, list[str]] = {}

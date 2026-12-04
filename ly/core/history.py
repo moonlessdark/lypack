@@ -141,6 +141,7 @@ class SwapRecord:
                 "path": str(patch.get("path", "")),
                 "style": str(patch.get("style", "")),
                 "originals": {str(k): str(v) for k, v in originals.items()},
+                "original_sha1": str(patch.get("original_sha1", "")),
             })
         model_patches = []
         for patch in raw.get("model_patches") or []:

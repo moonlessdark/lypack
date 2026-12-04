@@ -52,6 +52,10 @@ DATA_FILES = {
     "card": r"res\share\rule\card.ini",
     "attire_origin": r"res\ini\ui\attire\attire_origin.ini",
     "fashion_suit": r"res\ini\form\fashion_suit.ini",
+    # 普通坐骑（鹿 / 牛 / 骆驼 / 机关 / 趣味坐骑）：
+    # new_ride.ini 定义坐骑，show_ride.ini 给出游戏内分组。
+    "new_ride": r"res\share\ride\new_ride.ini",
+    "show_ride": r"res\share\ride\show_ride.ini",
     # 身份装分组名（少林/武当/移花宫/西山古墓…）。真实客户端把中文名放在
     # interface.idres / phrase.idres，attire_origin.ini 只提供分组 key。
     "interface": r"res\text\chineses\interface.idres",
@@ -64,6 +68,8 @@ DATA_PACKAGE_HINTS = {
     "itemartstatic": "share.package",
     "equipment": "share.package",
     "card": "share.package",
+    "new_ride": "share.package",
+    "show_ride": "share.package",
     "attire_origin": "ini.package",
     "fashion_suit": "ini.package",
     "interface": "text.package",
@@ -73,7 +79,8 @@ DATA_PACKAGE_HINTS = {
 SOURCE_PACKAGES = ["share.package", "text.package", "ini.package", "icon.package"]
 # 可选数据文件：缺失时功能降级，但不应阻止加载真实客户端。
 OPTIONAL_DATA_FILES = {
-    "attire_origin", "fashion_suit", "interface", "phrase"}
+    "attire_origin", "fashion_suit", "new_ride", "show_ride",
+    "interface", "phrase"}
 OBJ_PACKAGE = "obj_char.package"
 
 # 兼容旧接口 / 旧演示数据；真实数据的模型路径解析由 respaths 负责。
@@ -102,6 +109,17 @@ SUB_CARD_CLOTHING = "风物志·服装"
 SUB_CARD_WEAPON = "风物志·武器"
 SUB_CARD_ACCESSORY = "风物志"
 SUB_MOUNT = "战马"
+
+# 普通坐骑的界面分组来自 share\ride\show_ride.ini 的 [mount_list]：
+# mg_horse=马、mg_rare_beast=珍兽、mg_machine=机关、mg_funny=趣味。
+# 风物志战马（card.ini MainType=3）也归入“战马”，两类坐骑共用同一套换装流程。
+MOUNT_GROUP_LABELS = {
+    "mg_horse": SUB_MOUNT,
+    "mg_rare_beast": "珍兽",
+    "mg_machine": "机关",
+    "mg_funny": "趣味",
+}
+MOUNT_SUBCATEGORIES = (SUB_MOUNT, "珍兽", "机关", "趣味")
 
 # card.ini 的 MainType=5 是“挂件”，实际部位由 SubType 区分。
 # 五个部位都归入“饰品 -> 风物志”，由“细分”再次筛选。
@@ -617,7 +635,8 @@ class Catalog:
                *, category: str | None = None,
                subcategory: str | None = None,
                identity_group: str | None = None,
-               detail_type: str | None = None) -> list[ArtItem]:
+               detail_type: str | None = None,
+               has_appearance: bool | None = None) -> list[ArtItem]:
         text = text.strip().lower()
         sort_identity = bool(subcategory == SUB_IDENTITY or identity_group)
         out = []
@@ -629,6 +648,9 @@ class Catalog:
             if identity_group and it.identity_group != identity_group:
                 continue
             if detail_type and it.detail_type != detail_type:
+                continue
+            if has_appearance is not None and \
+                    bool(it.appearance_style) != has_appearance:
                 continue
             # 性别只约束服装；武器、坐骑不区分性别，避免切性别后整列表消失。
             if gender and it.category == CATEGORY_CLOTHING and \
@@ -1199,6 +1221,187 @@ def _build_equipment_items(res_dir: Path, equipment: dict[str, dict[str, str]],
     return items, unresolved
 
 
+_MOUNT_NPC_PREFIX = "res\\ini\\npc\\"
+
+
+def _mount_model_parts(res_dir: Path, raw_model: str) -> list[tuple[str, str]]:
+    """把坐骑逻辑名解析成真实部件（body / bridge）。
+
+    真实客户端的坐骑模型入口是 ``res\\ini\\npc\\<stem>.ini``：
+    ``horse=`` 是主体，``bridge=`` 是第二部件（马鞍/鞍具/鹿角等）；
+    少数组合坐骑（如轿子）没有 horse，只有 ``[COMPOSITE] mount=``。
+    只看模型文件名会把 ``ride_hawk_0101 -> ride_tercel_1_1.xmod``、
+    ``ride_haigui_0101 -> Tpose.xmod`` 这类条目误判成“模型缺失”。
+    """
+    raw = (raw_model or "").strip().strip('"').replace("/", "\\")
+    if not raw:
+        return []
+    stem = stem_of(raw)
+    if not stem:
+        return []
+    data = read_asset(Path(res_dir), _MOUNT_NPC_PREFIX + stem + ".ini")
+    if not data:
+        return []
+    merged: dict[str, str] = {}
+    for values in parse_ini(decode_text(data)).values():
+        merged.update(values)
+    horse = _find_key(merged, ("horse",))
+    bridge = _find_key(merged, ("bridge",))
+    mount = _find_key(merged, ("mount",))
+    parts: list[tuple[str, str]] = []
+    if horse:
+        parts.append(("body", horse))
+    if bridge:
+        parts.append(("bridge", bridge))
+    if not horse and mount:
+        # 轿子这类组合模型只有 mount=，它就是整体外观。
+        parts.append(("body", mount))
+    return parts
+
+
+def _expand_mount_parts(
+    res_dir: Path,
+    pairs: list[tuple[str, str, str]],
+) -> list[tuple[str, str, str]]:
+    """把坐骑的单条模型记录展开成 body / bridge 部件。
+
+    男女坐骑共用外观；一侧缺失时用另一侧补齐，避免女性视图里只剩一个部件。
+    """
+    expanded: list[tuple[str, str, str]] = []
+    for kind, male_path, female_path in pairs:
+        male_parts = _mount_model_parts(res_dir, male_path)
+        female_parts = _mount_model_parts(res_dir, female_path)
+        if not male_parts and not female_parts:
+            expanded.append((kind, male_path, female_path))
+            continue
+        male_by = {part_kind: path for part_kind, path in male_parts}
+        female_by = {part_kind: path for part_kind, path in female_parts}
+        part_kinds = list(dict.fromkeys(
+            [part_kind for part_kind, _ in male_parts]
+            + [part_kind for part_kind, _ in female_parts]))
+        for part_kind in part_kinds:
+            mp = male_by.get(part_kind, "")
+            fp = female_by.get(part_kind, "")
+            if mp or fp:
+                expanded.append((part_kind, mp or fp, fp or mp))
+    return expanded
+
+
+def _clean_ride_name(name: str) -> str:
+    """把“马哨【蒙古马】(14天)”这类道具名整理成坐骑名。"""
+    text = (name or "").strip()
+    if not text:
+        return ""
+    text = re.sub(r"^马哨\s*", "", text)
+    text = text.replace("【", "").replace("】", "")
+    text = _DAY_LIMIT_RE.sub("", text).strip()
+    return text
+
+
+def _build_ride_items(
+    res_dir: Path,
+    new_ride: dict[str, dict[str, str]],
+    show_ride: dict[str, dict[str, str]],
+    art: dict[str, dict[str, str]],
+    strings: dict[str, str],
+) -> tuple[list[ArtItem], int]:
+    """构建普通坐骑（new_ride.ini + itemartstatic.ini）。
+
+    与风物志战马（card.ini MainType=3）分开建条目，再统一归入“坐骑”类型；
+    分组直接采用 show_ride.ini 的 mg_horse / mg_rare_beast / mg_machine /
+    mg_funny，保证鹿、牛、骆驼等不会混进“战马”。
+    """
+    items: list[ArtItem] = []
+    unresolved = 0
+    art_lower = {k.lower(): v for k, v in art.items()}
+
+    group_of: dict[str, str] = {}
+    mount_list = next(
+        (values for key, values in show_ride.items()
+         if key.lower() == "mount_list"), {})
+    for group, ids in mount_list.items():
+        label = MOUNT_GROUP_LABELS.get((group or "").strip().lower(), "")
+        if not label:
+            continue
+        for section in str(ids).split(","):
+            section = section.strip()
+            if section:
+                group_of[section] = label
+
+    for section, values in new_ride.items():
+        if not section or not values:
+            continue
+        mount_name = (values.get("MountName", "") or "").strip()
+        art_fields = art.get(section) or art_lower.get(section.lower()) or {}
+        male_data = (art_fields.get("MaleModel", "") or "").strip()
+        female_data = (art_fields.get("FemaleModel", "") or "").strip()
+        if not male_data and not female_data:
+            continue
+
+        # 名称优先用 MountName（new_ride_deer_0102 -> 玉光雪鹿）；
+        # new_ 只是客户端内部前缀，查 stringname 时去掉。马类/水下坐骑
+        # 的 MountName 没有中文名时，再回退到 itemartstatic 的实际模型名。
+        model_stem = stem_of(male_data or female_data)
+        mount_key = mount_name[4:] if mount_name.lower().startswith("new_") else ""
+        candidates = [mount_name, mount_key, model_stem]
+        name = ""
+        for candidate in candidates:
+            if not candidate:
+                continue
+            name = _clean_ride_name(_lookup_string(strings, candidate))
+            if name:
+                break
+        if not name:
+            name = _clean_ride_name(mount_name) or mount_name or f"坐骑 {section}"
+
+        pairs = _expand_mount_parts(
+            res_dir, [("Mount", male_data, female_data)])
+        parts: list[ModelPart] = []
+        missing_models: list[str] = []
+        for kind, male_path, female_path in pairs:
+            male_model = (resolve_model_path(res_dir, male_path, "Mount")
+                          if male_path else "")
+            female_model = (resolve_model_path(res_dir, female_path, "Mount")
+                            if female_path else "")
+            if male_path and not male_model:
+                unresolved += 1
+                missing_models.append(male_path)
+            if female_path and not female_model:
+                unresolved += 1
+                missing_models.append(female_path)
+            if male_model or female_model:
+                parts.append(ModelPart(kind, male_model, female_model))
+
+        icon = resolve_asset_path(
+            res_dir, _find_key(art_fields, ("Photo", "Icon", "ArtIcon", "Image")))
+        if not icon and section.isdigit():
+            icon = resolve_asset_path(
+                res_dir, rf"gui\special\card\{section}.png")
+        if not (parts or icon):
+            continue
+
+        male_model = next((p.male for p in parts if p.male), "")
+        female_model = next((p.female for p in parts if p.female), "")
+        items.append(ArtItem(
+            key=f"ride:{section}",
+            name=name,
+            qname=mount_name,
+            equip_type="Mount",
+            icon=icon,
+            male_model=male_model,
+            female_model=female_model,
+            male_icon=icon,
+            female_icon=icon,
+            parts=parts,
+            category=CATEGORY_MOUNT,
+            subcategory=group_of.get(section, "其他坐骑"),
+            extra=dict(values),
+            source_section=section,
+            missing_models=list(dict.fromkeys(missing_models)),
+        ))
+    return items, unresolved
+
+
 def _build_card_items(res_dir: Path, card: dict[str, dict[str, str]],
                       art: dict[str, dict[str, str]],
                       strings: dict[str, str],
@@ -1260,9 +1463,15 @@ def _build_card_items(res_dir: Path, card: dict[str, dict[str, str]],
                     break
         parts: list[ModelPart] = []
         missing_models: list[str] = []
-        for kind, male_path, female_path in _pair_card_parts(male_raw, female_raw):
-            male_model = resolve_model_path(res_dir, male_path, kind) if male_path else ""
-            female_model = resolve_model_path(res_dir, female_path, kind) if female_path else ""
+        card_pairs = _pair_card_parts(male_raw, female_raw)
+        if category == CATEGORY_MOUNT:
+            # card.ini 只写 npc\ride_xxx，body / bridge 两个部件在 ini\npc 里；
+            # 展开后才能把鞍具等第二部件一起替换。
+            card_pairs = _expand_mount_parts(res_dir, card_pairs)
+        for kind, male_path, female_path in card_pairs:
+            resolve_kind = "Mount" if category == CATEGORY_MOUNT else kind
+            male_model = resolve_model_path(res_dir, male_path, resolve_kind) if male_path else ""
+            female_model = resolve_model_path(res_dir, female_path, resolve_kind) if female_path else ""
             if male_path and not male_model:
                 unresolved += 1
                 missing_models.append(male_path)
@@ -1477,6 +1686,8 @@ def load_catalog(
     art = parse_ini(read_table("itemartstatic.ini"))
     equipment = parse_ini(read_table("equipment.ini"))
     card = parse_ini(read_table("card.ini"))
+    new_ride = parse_ini(read_table("new_ride.ini"))
+    show_ride = parse_ini(read_table("show_ride.ini"))
     attire_text = read_table("attire_origin.ini")
     attire_sections = parse_r_sections(attire_text)
     attire_meta = parse_ini(attire_text)
@@ -1509,11 +1720,22 @@ def load_catalog(
         res_dir, card, art, strings,
         action_effects=parse_card_effect_models(
             decode_text(read_asset(res_dir, ACTION_EFFECT_PATH) or b"")))
+    ride_items, unresolved_ride = _build_ride_items(
+        res_dir, new_ride, show_ride, art, strings)
     # 演示数据 / 旧配置里 card.ini 可能与 equipment.ini 指向同一个 QName 和模型；
     # 名称与主模型都相同时只保留装备条目，避免列表里出现两遍。
     existing = {(it.name.lower(), norm_rel(it.model)) for it in items}
-    items.extend(it for it in card_items
-                 if (it.name.lower(), norm_rel(it.model)) not in existing)
+    new_card_items = [it for it in card_items
+                      if (it.name.lower(), norm_rel(it.model)) not in existing]
+    items.extend(new_card_items)
+    existing.update((it.name.lower(), norm_rel(it.model))
+                    for it in new_card_items)
+    for item in ride_items:
+        key = (item.name.lower(), norm_rel(item.model))
+        if key in existing:
+            continue
+        existing.add(key)
+        items.append(item)
     items.sort(key=lambda x: (x.name.lower(), x.key))
 
     items, hidden_day_limited = _drop_day_limited(items)
@@ -1526,9 +1748,10 @@ def load_catalog(
         warnings.append(
             f"已移除 {hidden_day_limited} 件带天数限制的限时资源"
             "（如“墨子剑鞘（1天）”）。")
-    if unresolved_eq or unresolved_card:
+    unresolved_total = unresolved_eq + unresolved_card + unresolved_ride
+    if unresolved_total:
         warnings.append(
-            f"有 {unresolved_eq + unresolved_card} 个模型字段未能在资源包中定位，"
+            f"有 {unresolved_total} 个模型字段未能在资源包中定位，"
             "这些条目仍可浏览，但不会参与替换。")
     if not items:
         warnings.append("未能从资源中解析出装备数据（可能不是完整客户端或版本不同）。")

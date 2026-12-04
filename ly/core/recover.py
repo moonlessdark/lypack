@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
@@ -25,7 +26,12 @@ from . import backup as backup_util
 from . import backupmeta, effectplan, iniedit, overlay, transaction
 from .history import SwapRecord
 from .pck import PckPackage, WriteEntry, rewrite_package
-from .respaths import clear_asset_index, decode_text, find_asset_exact
+from .respaths import (
+    clear_asset_index,
+    decode_text,
+    encode_text_like,
+    find_asset_exact,
+)
 
 
 class RecoverError(Exception):
@@ -314,14 +320,15 @@ def _build_restore_payload(package: Path, record: SwapRecord,
             patch = effect_patches.get(key)
             if patch is not None and current_entry is not None:
                 try:
-                    text, changed = effectplan.revert_style_effects(
+                    text, changed = effectplan.revert_style_patch(
                         decode_text(current.read_entry(current_entry)),
-                        patch.get("originals") or {})
+                        patch)
                 except Exception:  # noqa: BLE001 - 解析失败时退回整条目恢复
                     pass
                 else:
                     if changed:
-                        restore_map[current_entry.index] = text.encode("utf-8")
+                        restore_map[current_entry.index] = encode_text_like(
+                            current.read_entry(current_entry), text)
                         restored.append(current_entry.name)
                     else:
                         skipped.append(name)
@@ -555,6 +562,13 @@ def _restore_overlay_record_in_res(
             "覆盖层中找不到这条记录涉及的文件；"
             "请确认没有手动删除过 lypack_override.package。")
 
+    patches = {
+        _norm(str(patch.get("path", ""))): patch
+        for patch in getattr(record, "effect_patches", [])
+        if isinstance(patch, dict) and patch.get("path")
+        and isinstance(patch.get("originals"), dict)
+    }
+
     keep: set[str] = set()
     for other in keep_records or []:
         if other is record:
@@ -562,15 +576,52 @@ def _restore_overlay_record_in_res(
         if not record_is_overlay(res_dir, other):
             continue
         keep.update(_norm(name) for name in entry_names(other))
-    effective_remove = remove - keep
-    if not effective_remove:
+
+    merged = dict(current)
+    restored: list[str] = []
+    changed_any = False
+    for key in sorted(remove):
+        name, data = current[key]
+        patch = patches.get(key)
+        if patch is not None:
+            try:
+                text, changed = effectplan.revert_style_patch(
+                    decode_text(data), patch)
+            except Exception:  # noqa: BLE001 - 解析失败时退回整条目删除
+                text, changed = "", False
+            if changed:
+                new_data = encode_text_like(data, text)
+                base_hash = str(patch.get("original_sha1") or "")
+                fully_reverted = (base_hash
+                                  and hashlib.sha1(new_data).hexdigest()
+                                  == base_hash)
+                if fully_reverted:
+                    if key not in keep:
+                        merged.pop(key, None)
+                    # 其他记录也占用这个文件时保留覆盖层现状：内容已经回到
+                    # 原始基线，直接写回会把对方同样的修改一起删掉。
+                else:
+                    merged[key] = (name, new_data)
+                restored.append(name)
+                changed_any = True
+                continue
+            # 已经回滚过：没有别的记录占用时直接移除覆盖条目。
+            if key not in keep:
+                merged.pop(key, None)
+                restored.append(name)
+                changed_any = True
+            continue
+        if key not in keep:
+            merged.pop(key, None)
+            restored.append(name)
+            changed_any = True
+
+    if not changed_any:
         raise RecoverError(
             "这条记录的文件仍被其他换装记录占用，单独恢复会破坏它们的外观；"
             "请先恢复占用这些文件的记录。")
 
     safety = backup_util.create_safety(path) if path.is_file() else None
-    merged = {key: value for key, value in current.items()
-              if key not in effective_remove}
     if should_cancel is not None and should_cancel():
         raise RecoverError("已取消")
     try:
@@ -584,11 +635,11 @@ def _restore_overlay_record_in_res(
         raise RecoverError(str(exc)) from exc
 
     clear_asset_index(res_dir)
-    restored = [current[key][0] for key in sorted(effective_remove)]
     skipped = [name for name in entry_names(record)
                if _norm(name) not in remove]
     return RestoreResult(
-        source=path, safety=safety, restored=restored, skipped=skipped,
+        source=path, safety=safety, restored=sorted(set(restored)),
+        skipped=skipped,
         sources=[path] if path.exists() else [])
 
 

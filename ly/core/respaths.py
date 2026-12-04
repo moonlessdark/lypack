@@ -75,6 +75,21 @@ def decode_text(raw: bytes) -> str:
         return raw.decode("gb18030", "replace")
 
 
+def encode_text_like(raw: bytes, text: str) -> bytes:
+    """按原文件的编码写回文本，避免把 GBK ini 写成 UTF-8。
+
+    ``decode_text`` 只负责读；特效/动作表多为 GBK，直接 ``text.encode('utf-8')``
+    会让客户端读不出中文注释，甚至破坏后续解析。
+    """
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return b"\xef\xbb\xbf" + text.encode("utf-8", "replace")
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return text.encode("gb18030", "replace")
+    return text.encode("utf-8", "replace")
+
+
 def _dir_signature(res_dir: Path):
     rows = []
     try:

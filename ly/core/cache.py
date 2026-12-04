@@ -36,7 +36,9 @@ INDEX_CACHE_SCHEMA = 1
 # 15：目录记录外观风格显示名；外观风格改为按 wuji.ini 自动发现。
 # 16：风物志饰品逻辑键按 ini\card\<键>.ini 的 Model= 解析（修复背部/手部误报缺失）。
 # 17：ArtItem 记录 model_refs（模型字段所在表/段/键），供 alias 精确改写。
-CATALOG_CACHE_SCHEMA = 17
+# 18：外观书卡牌绑定优先取 desc2 “解锁风物志卡牌”，并过滤只有通用动作的旧武器。
+# 19：新增普通坐骑（new_ride / show_ride），坐骑展开 body + bridge 部件。
+CATALOG_CACHE_SCHEMA = 19
 
 
 def cache_root() -> Path:
