@@ -2420,6 +2420,34 @@ def test_gameproc() -> None:
     print("gameproc OK")
 
 
+def test_links() -> None:
+    """发布链接：固定资源名、加速线路、前缀斜杠兼容。"""
+    from ly import links
+
+    assert links.ASSET_NAME.endswith(".zip")
+    assert links.releases_url().endswith("/releases/latest")
+    asset = links.latest_asset_url()
+    assert asset.endswith("/releases/latest/download/" + links.ASSET_NAME)
+    bust = links.latest_asset_url(cache_bust=True)
+    assert bust.startswith(asset) and "?t=" in bust
+
+    assert (links.accelerated_url("https://ghfast.top/", asset)
+            == "https://ghfast.top/" + asset)
+    assert (links.accelerated_url("https://ghfast.top", asset)
+            == "https://ghfast.top/" + asset)
+
+    routes = links.proxy_links(asset)
+    assert len(routes) == len(links.ACCELERATORS) >= 2
+    assert len({acc.prefix for acc in links.ACCELERATORS}) == len(links.ACCELERATORS)
+    for (name, url), acc in zip(routes, links.ACCELERATORS):
+        assert name == acc.name
+        assert url == acc.prefix.rstrip("/") + "/" + asset
+    assert links.is_configured() == (
+        bool(links.OWNER) and bool(links.REPO)
+        and not links.OWNER.startswith("YOUR_"))
+    print("links OK")
+
+
 def test_changelog() -> None:
     """更新日志、客户简版与版本号必须一致。"""
     import importlib.util
@@ -2743,6 +2771,7 @@ def main() -> None:
     test_cache_cleanup()
     test_validate_res_dir()
     test_gameproc()
+    test_links()
     test_changelog()
     shutil.rmtree(_CACHE_TMP, ignore_errors=True)
     shutil.rmtree(_META_TMP, ignore_errors=True)

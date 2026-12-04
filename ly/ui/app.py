@@ -6,14 +6,16 @@ import re
 import sys
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import ttk
 
 from ..changelog import RELEASES
 from ..core.config import Config
 from ..version import APP_NAME, APP_VERSION, BUILD_INFO
 from .archive_tab import ArchiveTab
+from .dialogs import ClearCacheDialog, HelpDialog, MessageDialog
 from .swap_tab import SwapTab
 from .theme import FONT_FAMILY, Theme, set_windows_dpi_awareness
+from .update_dialog import UpdateDialog
 from .widgets import GradientBar, RoundButton, StatusBar, rounded_rect
 
 try:  # 可选：拖拽打开 .package（pip install tkinterdnd2）
@@ -255,19 +257,28 @@ class App(_BaseTk):
                 "把文件夹重新打包为 PCK0 资源包（自动沿用时间戳与顺序）",
                 "直接编辑资源包：替换、添加、删除条目",
                 "内置图片预览，支持 DDS（DXT1/3/5）等格式",
-                "换装（基础版）：读取 res 装备数据，替换 obj_char.package 外观",
+                "一键换装：外观修改可随时恢复，不会影响游戏官方文件",
+            ]),
+            ("换装与恢复", [
+                "换装只保存本次外观变化，不会改动游戏官方文件，"
+                "也不需要提前备份整包",
+                "可在“替换记录”里恢复单件装备，也可一键撤销全部换装",
+                "恢复后游戏会回到修改前的原始外观",
+                "旧版换装记录仍可恢复；从旧版本升级时，"
+                "建议先恢复旧记录再使用新版换装",
             ]),
             ("说明", [
                 "资源包格式：PCK0 头 + 条目表 + zlib 数据流",
                 "本工具为旧版“蓝羽 Pack TooL v1.8”的 Python / Tkinter 重构版，",
                 "在 Windows 10 / 11 64 位系统上运行，无需任何 C++ 组件。",
-                "修改客户端资源前请务必备份原文件。",
+                "直接编辑或重新打包资源包前请先备份原文件；"
+                "使用换装功能则无需担心，官方文件不会被改动。",
             ]),
             ("致敬 · 旧版“蓝羽”", [
                 "本工具的前身是 2013 年发布的“蓝羽 Pack TooL v1.8”。",
                 "在那个资源包工具还很稀缺的年代，它为无数玩家解包、改包、换装",
                 "提供了最直接的帮助；它留下的“配置.LYS + .BAK”工作流，",
-                "也被本重构版完整沿用至今。",
+                "也被本重构版沿用至今。",
             ]),
             ("声明", [
                 "仅供学习与个人娱乐使用，请勿用于商业用途。",
@@ -305,28 +316,24 @@ class App(_BaseTk):
         meta = meta_path()
         if meta.is_file():
             try:
-                meta_text = (f"{meta}\n"
-                             f"（约 {human_size(meta.stat().st_size)}，"
+                meta_note = (f"（约 {human_size(meta.stat().st_size)}，"
                              "不会被清理）")
             except OSError:
-                meta_text = f"{meta}\n（不会被清理）"
+                meta_note = "（不会被清理）"
         else:
-            meta_text = f"{meta}\n（尚未生成，不会被清理）"
+            meta_note = "（尚未生成，不会被清理）"
+        meta_text = f"{meta}\n{meta_note}"
         if files <= 0:
-            messagebox.showinfo(
-                "清理缓存",
-                f"当前没有缓存文件。\n\n缓存目录：\n{root}\n\n"
-                f"备份元数据：\n{meta_text}",
-                parent=self)
+            MessageDialog(
+                self, self.theme, title="清理缓存",
+                subtitle="当前没有缓存文件，无需清理。",
+                rows=(("缓存目录", str(root)),
+                      ("备份元数据", meta_text))).show()
             return
-        if not messagebox.askyesno(
-                "清理缓存",
-                f"缓存目录：\n{root}\n\n"
-                f"共 {files} 个文件，约 {human_size(size)}。\n"
-                "清理后下次打开资源包会重新建立索引，首次加载会稍慢。\n\n"
-                f"备份元数据：\n{meta_text}\n\n"
-                "不会删除配置、备份、元数据或游戏资源，是否继续？",
-                parent=self):
+        dialog = ClearCacheDialog(
+            self, self.theme, cache_dir=str(root), meta_text=meta_text,
+            files=files, size_text=human_size(size))
+        if not dialog.show():
             return
         removed, freed = clear_cache()
         # 内存里的路径索引也一起释放，下次按当前磁盘状态重建。
@@ -342,44 +349,53 @@ class App(_BaseTk):
             pass
         self.status.set_message(
             f"已清理缓存：{removed} 个文件，释放 {human_size(freed)}")
-        messagebox.showinfo(
-            "清理完成",
-            f"已删除 {removed} 个缓存文件，释放约 {human_size(freed)}。\n\n"
-            f"缓存目录：\n{root}\n\n"
-            f"备份元数据保留在：\n{meta}",
-            parent=self)
+        MessageDialog(
+            self, self.theme, title="清理完成",
+            subtitle="缓存已清空，下次打开资源包会自动重建。",
+            rows=(("已删除", f"{removed} 个文件"),
+                  ("释放空间", human_size(freed)),
+                  ("缓存目录", str(root)),
+                  ("备份元数据（已保留）", str(meta)))).show()
 
     def _show_help(self) -> None:
-        messagebox.showinfo(
-            "使用说明",
-            "资源包管理\n"
-            "1. 点击“打开资源包”选择 .package 文件；\n"
-            "2. “一键解压”会把内容解到 <文件名>.files 目录，并生成 .BAK 与 配置.LYS；\n"
-            "3. 修改文件后，用“打包文件夹”选择 <文件名>.files 目录重新生成资源包；\n"
-            "4. 也可以在列表中右键替换 / 添加 / 删除条目，再“另存为”；\n"
-            "5. 工具条上可开关预览面板、调整打包压缩级别（1 最快，9 最小）。\n\n"
-            "一键换装\n"
-            "1. 选择游戏 res 目录并“加载数据”；\n"
-            "2. 左右两侧分别选择当前装备和想替换成的装备；\n"
-            "3. 点击“确认修改”，工具会修改模型所在的资源包"
-            "（obj_char_b / obj_char_g / obj_weapon / 坐骑包等）；\n"
-            "   第一次修改某个包时会生成 <包名>.orig_bak 原始备份，"
-            "之后不再为每次应用复制整包；\n"
-            "4. 已替换的装备会记录在“替换记录”抽屉中，可定位或清空；\n"
-            "5. “改回原来”现在叫“恢复到最初状态”，只列原始备份，"
-            "按服装男 / 服装女 / 武器 / 坐骑归类；\n"
-            "6. 恢复前会覆盖保存一份 <包名>.restore_bak 安全快照，"
-            "用于撤销最近一次还原；恢复成功后对应换装记录会同步删除；\n"
-            "7. “替换记录”里的“恢复这一项”只把该装备的条目从原始备份恢复，"
-            "同批其他修改保持不变。\n\n"
-            "游戏更新\n"
-            "工具会在 %APPDATA%\\LYPackTool\\backup_meta.json 记录原始备份指纹。\n"
-            "检测到游戏更新后，需先“重建原始基线”，旧换装记录会变成"
-            "“待重新应用”，可在替换记录里重新应用。\n\n"
-            "缓存\n"
-            "%LOCALAPPDATA%\\LYPackTool\\cache 保存资源索引、装备目录和预览图，\n"
-            "页头“清理缓存”可一键删除；不会影响配置、备份、元数据或游戏资源。",
-            parent=self)
+        """打开“使用说明”窗口（同一时间只保留一个）。"""
+        existing = getattr(self, "_help_win", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.deiconify()
+                    existing.lift()
+                    existing.focus_set()
+                    return
+            except tk.TclError:
+                pass
+            self._help_win = None
+        win = HelpDialog(self, self.theme)
+        self._help_win = win
+        win.bind("<Destroy>", self._on_help_destroy, add="+")
+
+    def _on_help_destroy(self, event: tk.Event) -> None:
+        if event.widget is getattr(self, "_help_win", None):
+            self._help_win = None
+
+    def _show_update(self) -> None:
+        """打开“检查更新 / 下载帮助”窗口（同一时间只保留一个）。"""
+        existing = getattr(self, "_update_win", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.deiconify()
+                    existing.lift()
+                    existing.focus_set()
+                    return
+            except tk.TclError:
+                pass
+            self._update_win = None
+        self._update_win = UpdateDialog(
+            self, self.theme, on_close=self._on_update_closed)
+
+    def _on_update_closed(self) -> None:
+        self._update_win = None
 
     def _show_changelog(self) -> None:
         """打开面向客户的版本更新说明窗口。
@@ -437,6 +453,8 @@ class App(_BaseTk):
         footer.pack(side="bottom", fill="x", pady=(px(10), 0))
         RoundButton(footer, self.theme, "关闭", variant="primary",
                     command=close).pack(side="right")
+        RoundButton(footer, self.theme, "下载最新版", variant="soft",
+                    command=self._show_update).pack(side="left")
 
         body = tk.Frame(pad, bg=c["surface"])
         body.pack(fill="both", expand=True)

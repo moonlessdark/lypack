@@ -244,12 +244,28 @@ python -m PyInstaller --noconfirm --clean LYPackTool.spec
 
 spec 只从 `main.py` 分析依赖，不会把 `tools/`、`tests/`、`demo/` 打进发布包；
 同时排除了 numpy / pandas / Qt / AVIF 插件等未使用依赖，以及 Tcl/Tk 自带的
-示例、本地化消息和时区数据。当前构建产物约 28 MB。
+示例、本地化消息和时区数据。当前产物文件夹约 29 MB，压缩成 zip 约 14 MB。
 
-产物在 `dist\LYPackTool\`，请**整个文件夹一起分发**，不要只拷贝 EXE。
+产物在 `dist\LYPackTool-win64\`，请**整个文件夹一起分发**，不要只拷贝 EXE。
 
 > 本项目未购买数字证书，Windows SmartScreen 在首次下载运行时可能提示
 > “未知发布者”。请从可信来源下载，并核对发布页提供的 SHA256。
+
+### 发布与更新
+
+界面上的“更新说明 → 下载最新版”入口只负责打开 GitHub Release 页面和下载线路，
+不在程序内自动下载；发布地址和国内加速线路都集中在 `ly/links.py`：
+
+- `OWNER` / `REPO`：GitHub 发布仓库。源码仓库可以保持私有，另建一个只放
+  Release 的公开仓库即可；
+- `ASSET_NAME`：固定为 `LYPackTool-win64.zip`，这样
+  `releases/latest/download/<名称>` 才能长期指向最新版；
+- `ACCELERATORS`：国内加速线路，第三方公益服务，**每次发版前逐条实测**；
+- `QQ_GROUP`：可选，填写后“全部线路失效”时界面会显示。
+
+发版时建议同时上传两个文件：固定名 `LYPackTool-win64.zip` 和带版本号的
+`LYPackTool-<版本>-win64.zip`。Release 正文里写更新说明、SHA256、加速链接和
+覆盖更新步骤；用户可以在“更新说明 → 下载最新版 → 校验下载文件”里本地核对哈希。
 
 ---
 

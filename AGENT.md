@@ -79,7 +79,7 @@ python tools\make_demo.py      :: 重新生成 demo/demo.package 与 demo/demo_r
 python tools\make_changelog.py :: 生成根目录 CHANGELOG.md 与 更新说明.md
 python tests\test_pck.py       :: PCK0 读写闭环
 python tests\test_features.py  :: DDS / 换装 / 备份 / 记录
-build.bat                      :: PyInstaller 打包到 dist\LYPackTool
+build.bat                      :: PyInstaller 打包到 dist\LYPackTool-win64
 python -m PyInstaller --noconfirm --clean LYPackTool.spec
                                :: 等价于 build.bat（直接调用 spec）
 ```
@@ -122,7 +122,7 @@ python -m PyInstaller --noconfirm --clean LYPackTool.spec
     不出现文件名、字段名和内部实现。
 14. **发布包用 `LYPackTool.spec`，不要再手写 PyInstaller 参数**。spec 里显式排除了
     开发目录、未使用的重型依赖和 Tcl/Tk 的示例 / 本地化 / 时区数据；新增运行时
-    依赖时先确认它不会被 `EXCLUDES` 误伤，并检查 `dist\LYPackTool\` 体积。
+    依赖时先确认它不会被 `EXCLUDES` 误伤，并检查 `dist\LYPackTool-win64\` 体积。
 15. **可再生数据只能写 `%LOCALAPPDATA%\LYPackTool\cache`**；配置、备份和游戏资源
     不能放进缓存目录。索引 / 目录缓存必须带包大小 + mtime 签名，失效后自动重建；
     “清理缓存”只删缓存目录与旧版 `%TEMP%\lypack_preview`，并提示

@@ -59,7 +59,9 @@ def render_internal() -> str:
     parts = [INTERNAL_HEADER]
     parts.append("\n## [未发布]\n\n")
     if PENDING:
-        for change in PENDING:
+        for index, change in enumerate(PENDING):
+            if index:
+                parts.append("\n")
             parts.append(f"**{change.date}**\n")
             parts.extend(_render_sections(change.sections))
     else:

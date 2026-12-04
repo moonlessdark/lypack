@@ -7,7 +7,7 @@
 python -m PyInstaller --noconfirm --clean LYPackTool.spec
 ```
 
-或直接双击 / 运行 ``build.bat``。产物在 ``dist\\LYPackTool\\``，
+或直接双击 / 运行 ``build.bat``。产物在 ``dist\\LYPackTool-win64\\``，
 请整个文件夹一起分发。
 
 说明：
@@ -128,5 +128,5 @@ coll = COLLECT(
     a.datas,
     strip=False,
     upx=False,
-    name="LYPackTool",
+    name="LYPackTool-win64",
 )
