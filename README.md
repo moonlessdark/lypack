@@ -180,8 +180,8 @@ File=res\obj_char_g.package
   检测到游戏更新后需先“重建原始基线”，旧版记录标记为“待重新应用”；
 - 旧版本留下的 `*.bak_时间戳` 可在还原窗口“清理旧版快照”中删除。
 
-> 2.3.0 起默认使用优先加载覆盖层，原始资源包不再被修改，因此不需要新的
-> `orig_bak`。如果之前用 2.2.x 及更早版本改过 `obj_char.package`，那份
+> 2.1.0 起默认使用优先加载覆盖层，原始资源包不再被修改，因此不需要新的
+> `orig_bak`。如果之前用 2.0.x 及更早版本改过 `obj_char.package`，那份
 > “原始备份”代表升级时的状态；请先恢复旧记录，再使用覆盖层。
 
 > 换装数据格式已按 2026-12 客户端校准；客户端大版本更新后仍需按 `AGENT.md`
@@ -304,14 +304,15 @@ lypack/
 ├─ 启动.bat               # Windows 启动脚本
 ├─ build.bat              # PyInstaller 打包脚本（调用 spec）
 ├─ LYPackTool.spec        # PyInstaller 打包配置（精简依赖与无用数据）
-├─ CHANGELOG.md           # 版本更新日志（由 ly/changelog.py 生成）
+├─ CHANGELOG.md           # 内部详细更新日志（由 ly/changelog.py 生成）
+├─ 更新说明.md            # 客户版简版更新说明（同一数据源生成）
 ├─ version_info.txt       # EXE 版本信息
 ├─ app.manifest           # asInvoker + 高 DPI 感知
 ├─ assets/                # 图标（app.ico / app.png）
 ├─ requirements.txt
 ├─ ly/
 │  ├─ version.py
-│  ├─ changelog.py        # 版本更新日志数据源（界面与 CHANGELOG.md 共用）
+│  ├─ changelog.py        # 版本日志数据源（客户版 + 内部版 + 暂存区）
 │  ├─ core/
 │  │  ├─ pck.py           # PCK0 资源包读写（含加密索引 / 增量写回）
 │  │  ├─ respaths.py      # 包内路径索引、模型路径解析、文本解码
@@ -336,7 +337,7 @@ lypack/
 │     └─ swap_tab.py      # 一键换装页
 ├─ tools/
 │  ├─ make_demo.py        # 生成演示包与演示 res 目录
-│  └─ make_changelog.py   # 根据 ly/changelog.py 生成根目录 CHANGELOG.md
+│  └─ make_changelog.py   # 生成根目录 CHANGELOG.md 与 更新说明.md
 ├─ tests/
 │  ├─ test_pck.py         # 格式读写闭环测试
 │  └─ test_features.py    # DDS / 换装 / 备份 / 记录 / 按记录恢复测试
@@ -390,15 +391,17 @@ file = <内部路径> = DC 07 07 1F 06 38 23 00 00
 
 ## 更新日志
 
-版本变化记录在根目录 [`CHANGELOG.md`](CHANGELOG.md)，程序内右上角
-“更新日志”按钮展示同一份内容。修改 `ly/changelog.py` 后运行：
+版本变化记录在根目录 [`CHANGELOG.md`](CHANGELOG.md)（内部详细版）与
+[`更新说明.md`](更新说明.md)（客户简版，程序内右上角“更新说明”展示同一份内容）。
+两份文件都从 `ly/changelog.py` 生成，修改后运行：
 
 ```bat
 python tools\make_changelog.py
 ```
 
-重新生成 `CHANGELOG.md`；发布前请同步 `ly\version.py` 与 `version_info.txt`
-的版本号。
+日常功能更新 / bug 修复先写进 `ly/changelog.py` 的 `PENDING` 暂存区；
+收到明确的发版指令后再合并成一个 `Release`，并同步 `ly\version.py` 与
+`version_info.txt` 的版本号。客户版只写新增 / 修复，不出现文件名和字段名。
 
 ---
 

@@ -540,6 +540,8 @@ class SwapTab(tk.Frame):
         self.config.set("swap_gender", key)
         self.left.set_gender(key)
         self.right.set_gender(key)
+        # 待修改清单里的“性别”跟随当前选择，避免显示与实际写入不一致。
+        self._refresh_pending()
         self.action_info.configure(text=f"已切换为{'男' if key == 'male' else '女'}性外观")
 
     # ------------------------------------------------------------- 类型筛选
@@ -1175,13 +1177,14 @@ class SwapTab(tk.Frame):
 
         table = tk.Frame(self.pending_body, bg=c["surface"])
         table.pack(fill="both", expand=True, padx=px(16), pady=(0, px(6)))
-        columns = ("source", "target", "type")
+        columns = ("source", "target", "gender", "type")
         self.pending_tree = ttk.Treeview(table, columns=columns, show="headings",
                                          height=4, selectmode="extended")
         self.pending_table = AdaptiveColumns(self.pending_tree, self.theme, (
             TableColumn("source", "当前装备（将被改写）", 300,
                         adaptive=True, weight=3),
             TableColumn("target", "改为外观", 300, adaptive=True, weight=3),
+            TableColumn("gender", "性别", 64, sample="未记录"),
             TableColumn("type", "类型", 150, adaptive=True, weight=2),
         ))
         sb = ttk.Scrollbar(table, orient="vertical",
@@ -1236,7 +1239,7 @@ class SwapTab(tk.Frame):
 
         table = tk.Frame(self.history_body, bg=c["surface"])
         table.pack(fill="both", expand=True, padx=px(16), pady=(0, px(6)))
-        columns = ("source", "target", "type", "status", "replaced",
+        columns = ("source", "target", "type", "gender", "status", "replaced",
                    "style", "time")
         self.history_tree = ttk.Treeview(table, columns=columns,
                                          show="headings", height=4,
@@ -1246,6 +1249,7 @@ class SwapTab(tk.Frame):
                         adaptive=True, weight=3),
             TableColumn("target", "已替换为", 280, adaptive=True, weight=3),
             TableColumn("type", "类型", 140, adaptive=True, weight=2),
+            TableColumn("gender", "性别", 64, sample="未记录"),
             TableColumn("status", "状态", 95),
             TableColumn("replaced", "资源数", 60),
             TableColumn("style", "武技外观", 80),
@@ -1283,6 +1287,12 @@ class SwapTab(tk.Frame):
                     command=self._locate_history).pack(side="right",
                                                        padx=(gap, 0))
 
+    def _pending_gender_label(self, src: ArtItem) -> str:
+        """待修改项按当前顶部性别显示将要写入的男 / 女模型。"""
+        if src.category != CATEGORY_CLOTHING:
+            return "不分"
+        return "男" if self._gender_key() == "male" else "女"
+
     def _refresh_pending(self) -> None:
         """刷新清单表格、按钮文字与摘要（不改变抽屉开合状态）。"""
         self.pending_table.clear()
@@ -1290,6 +1300,7 @@ class SwapTab(tk.Frame):
             self.pending_table.insert("", "end", iid=str(index), values=(
                 src.label or src.key,
                 dst.label or dst.key,
+                self._pending_gender_label(src),
                 src.type_label or "-",
             ))
         count = len(self.pending)
@@ -1676,6 +1687,7 @@ class SwapTab(tk.Frame):
                 rec.source_label or rec.source_key,
                 rec.target_label or rec.target_key,
                 rec.source_type or "-",
+                rec.gender_label,
                 rec.status_label,
                 rec.replaced,
                 rec.appearance_label,
@@ -2191,7 +2203,8 @@ class SwapTab(tk.Frame):
                 self.catalog.res_dir, entries,
                 backup=";".join(backup_holder["names"]),
                 packages=[p.name for p in batch.packages],
-                entry_packages=entry_packages)
+                entry_packages=entry_packages,
+                gender=self._gender_key())
             self._refresh_history()
             self.status.stop_progress(
                 f"已重新应用 {len(applied)} 项")
@@ -2726,7 +2739,8 @@ class SwapTab(tk.Frame):
                     catalog.res_dir, entries,
                     backup=";".join(backup_holder["names"]),
                     packages=[p.name for p in batch.packages],
-                    entry_packages=entry_packages)
+                    entry_packages=entry_packages,
+                    gender=self._gender_key())
                 done_keys = {(plan.original.key, plan.target.key)
                              for plan, _n in applied
                              if plan.original is not None and plan.target is not None}

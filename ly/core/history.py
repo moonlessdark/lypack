@@ -70,6 +70,8 @@ class SwapRecord:
     target_key: str = ""
     target_label: str = ""
     target_type: str = ""
+    # 本次换装使用的性别（male / female）；旧记录没有该字段时为空。
+    gender: str = ""
     replaced: int = 0
     backup: str = ""
     time: str = ""
@@ -121,6 +123,18 @@ class SwapRecord:
         return "是" if self.uses_appearance_style else "否"
 
     @property
+    def gender_label(self) -> str:
+        """服装显示本次换装使用的性别；武器 / 坐骑 / 饰品不分性别。"""
+        if self.category != "时装":
+            return "不分"
+        if self.gender == "male":
+            return "男"
+        if self.gender == "female":
+            return "女"
+        # 2.1.1 之前的服装记录没有保存性别，不能猜测。
+        return "未记录"
+
+    @property
     def status_label(self) -> str:
         return "待重新应用" if self.status == "pending" else "已应用"
 
@@ -132,6 +146,7 @@ class SwapRecord:
             "target_key": self.target_key,
             "target_label": self.target_label,
             "target_type": self.target_type,
+            "gender": self.gender,
             "replaced": self.replaced,
             "backup": self.backup,
             "time": self.time,
@@ -191,6 +206,7 @@ class SwapRecord:
             target_key=str(raw.get("target_key", "")),
             target_label=str(raw.get("target_label", "")),
             target_type=str(raw.get("target_type", "")),
+            gender=str(raw.get("gender", "") or ""),
             replaced=int(raw.get("replaced", 0) or 0),
             backup=str(raw.get("backup", "")),
             time=str(raw.get("time", "")),
@@ -274,6 +290,7 @@ class SwapHistory:
         effect_mode: str = "",
         model_patches: list[dict] | None = None,
         mode: str = "",
+        gender: str = "",
     ) -> SwapRecord:
         """追加一条操作记录：source 被替换成 target。"""
         return self.add_batch(
@@ -282,6 +299,7 @@ class SwapHistory:
               effect_mode, model_patches, mode)],
             backup=backup,
             packages=packages,
+            gender=gender,
         )[0]
 
     def add_batch(
@@ -293,6 +311,7 @@ class SwapHistory:
         batch: str = "",
         packages: list[str] | None = None,
         entry_packages: list[list[str]] | None = None,
+        gender: str = "",
     ) -> list[SwapRecord]:
         """追加一整批换装记录，共用同一份备份与批次号。
 
@@ -324,6 +343,8 @@ class SwapHistory:
                 target_key=target.key,
                 target_label=target.label,
                 target_type=target.equip_type,
+                # 性别只属于服装；武器 / 坐骑 / 饰品即使批量里带了性别也不保存。
+                gender=gender if _category_of(source.equip_type) == "时装" else "",
                 replaced=replaced,
                 backup=backup,
                 time=time_text,

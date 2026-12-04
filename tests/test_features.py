@@ -898,10 +898,11 @@ def test_history() -> None:
         dst = swapper.ArtItem(key="k2", name="飞雪", equip_type="时装")
 
         hist.add(res, src, dst, 4, backup="obj_char.package.bak_1",
-                 replacements=[("a.xmod", "b.xmod")])
+                 replacements=[("a.xmod", "b.xmod")], gender="male")
         recs = hist.records(res)
         assert len(recs) == 1 and recs[0].target_label == "飞雪"
         assert recs[0].category == "时装"
+        assert recs[0].gender == "male" and recs[0].gender_label == "男"
 
         # 同一装备再次替换：保留操作记录，当前状态取最后一次
         hist.add(res, src, swapper.ArtItem(key="k3", name="流云"), 2,
@@ -915,6 +916,7 @@ def test_history() -> None:
         hist2 = SwapHistory(Config(cfg_path))
         assert len(hist2.records(res)) == 2
         assert hist2.current_records(res)[0].target_label == "流云"
+        assert hist2.records(res)[0].gender_label == "男"
 
         # 按备份回退：回到 bak_2 之前，应重新显示“青衫 → 飞雪”
         assert hist2.remove_by_backup(res, "obj_char.package.bak_2") is True
@@ -932,10 +934,12 @@ def test_history() -> None:
             [(src, dst, 3, [("a.xmod", "b.xmod")]),
              (src2, dst2, 2, [("c.xmod", "d.xmod")])],
             backup="obj_char.package.bak_batch",
+            gender="female",
         )
         assert len(batch_recs) == 2
         assert batch_recs[0].batch == batch_recs[1].batch
         assert all(r.batch_size == 2 for r in batch_recs)
+        assert all(r.gender_label == "女" for r in batch_recs)
         assert batch_recs[0].batch_label == "批量 2 件"
         assert len(hist2.current_records(res)) == 2
 
@@ -2417,27 +2421,45 @@ def test_gameproc() -> None:
 
 
 def test_changelog() -> None:
-    """更新日志数据、版本号与根目录 CHANGELOG.md 必须一致。"""
+    """更新日志、客户简版与版本号必须一致。"""
     import importlib.util
+    import re
 
-    from ly.changelog import RELEASES
+    from ly.changelog import PENDING, RELEASES
     from ly.version import APP_VERSION
 
     assert RELEASES, "更新日志不能为空"
     assert RELEASES[0].version == APP_VERSION, (RELEASES[0].version, APP_VERSION)
+    # 客户版只讲新增 / 修复，不允许出现文件名、扩展名、路径或内部字段。
+    internal_detail = re.compile(
+        r"\.(?:ini|xml|package|patch|xmod|dds|png|jpe?g|py|json)\b"
+        r"|\\|%[A-Z]+%|_[a-z0-9]",
+        re.IGNORECASE,
+    )
     for release in RELEASES:
         assert release.version and release.date, release
-        assert release.sections, f"{release.version} 没有任何条目"
-        for title, items in release.sections:
+        assert release.notes, f"{release.version} 缺少客户版更新说明"
+        assert release.sections, f"{release.version} 没有任何内部条目"
+        for title, items in release.notes + release.sections:
             assert title and items, (release.version, title)
+        for title, items in release.notes:
+            for item in items:
+                assert not internal_detail.search(item), (
+                    "客户版更新说明不应包含文件名 / 字段名", release.version, item)
+    for change in PENDING:
+        assert change.date and change.notes and change.sections, change
 
     spec = importlib.util.spec_from_file_location(
         "make_changelog", ROOT / "tools" / "make_changelog.py")
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    generated = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert generated == mod.render(), "CHANGELOG.md 已过期，请运行 tools/make_changelog.py"
+    customer = (ROOT / "更新说明.md").read_text(encoding="utf-8")
+    assert customer == mod.render_customer(), (
+        "更新说明.md 已过期，请运行 tools/make_changelog.py")
+    internal = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert internal == mod.render_internal(), (
+        "CHANGELOG.md 已过期，请运行 tools/make_changelog.py")
     print("changelog OK")
 
 

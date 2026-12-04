@@ -82,7 +82,7 @@ class App(_BaseTk):
 
         RoundButton(right, self.theme, "清理缓存", variant="ghost",
                     command=self._clear_cache).pack(side="left", padx=(0, px(16)))
-        RoundButton(right, self.theme, "更新日志", variant="ghost",
+        RoundButton(right, self.theme, "更新说明", variant="ghost",
                     command=self._show_changelog).pack(side="left", padx=(0, px(16)))
         RoundButton(right, self.theme, "使用说明", variant="ghost",
                     command=self._show_help).pack(side="left", padx=(0, px(16)))
@@ -382,9 +382,11 @@ class App(_BaseTk):
             parent=self)
 
     def _show_changelog(self) -> None:
-        """打开版本更新日志窗口。
+        """打开面向客户的版本更新说明窗口。
 
-        内容只从 ``ly.changelog.RELEASES`` 读取，界面里不硬编码版本历史。
+        内容只从 ``ly.changelog.RELEASES`` 的 ``notes`` 读取（客户简版）；
+        带文件名 / 字段的内部详细日志在仓库 ``CHANGELOG.md``，
+        界面里不硬编码版本历史。
         """
         existing = getattr(self, "_changelog_win", None)
         if existing is not None:
@@ -401,7 +403,7 @@ class App(_BaseTk):
         px = self.theme.px
         win = tk.Toplevel(self)
         self._changelog_win = win
-        win.title(f"更新日志 · {APP_NAME}")
+        win.title(f"更新说明 · {APP_NAME}")
         win.configure(bg=c["bg"])
         win.transient(self)
         win.minsize(px(560), px(420))
@@ -425,7 +427,7 @@ class App(_BaseTk):
         pad = tk.Frame(card, bg=c["surface"])
         pad.pack(fill="both", expand=True, padx=px(22), pady=px(18))
 
-        tk.Label(pad, text="更新日志", bg=c["surface"], fg=c["ink"],
+        tk.Label(pad, text="更新说明", bg=c["surface"], fg=c["ink"],
                  font=self.theme.font_title, anchor="w").pack(fill="x")
         tk.Label(pad, text=f"当前版本 v{APP_VERSION} · {BUILD_INFO}",
                  bg=c["surface"], fg=c["muted"], font=self.theme.font_small,
@@ -457,7 +459,7 @@ class App(_BaseTk):
         for release in RELEASES:
             text.insert("end", f"v{release.version}", "ver")
             text.insert("end", f"    {release.date}\n", "date")
-            for title, items in release.sections:
+            for title, items in release.notes:
                 text.insert("end", title + "\n", "sec")
                 for item in items:
                     text.insert("end", "· " + item + "\n", "item")

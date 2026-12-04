@@ -30,9 +30,10 @@ SoftWareReBuild/
    ├─ build.bat                 # PyInstaller 打包（调用 LYPackTool.spec）
    ├─ LYPackTool.spec           # PyInstaller 配置：--onedir、窗口程序、精简依赖
    ├─ requirements.txt          # 可选依赖：ttkbootstrap / Pillow
-   ├─ CHANGELOG.md              # 版本更新日志（由 ly/changelog.py 生成）
+   ├─ CHANGELOG.md              # 内部详细更新日志（由 ly/changelog.py 生成）
+   ├─ 更新说明.md               # 客户版简版更新说明（同一数据源生成）
    ├─ ly/
-   │  ├─ changelog.py           # 版本更新日志数据源（界面与 CHANGELOG.md 共用）
+   │  ├─ changelog.py           # 版本更新日志数据源（客户版 + 内部版 + 暂存区）
    │  ├─ core/
    │  │  ├─ pck.py              # PCK0 读写（核心格式，含加密索引 / 增量写回）
    │  │  ├─ respaths.py         # res 包内路径索引、模型路径解析、文本解码
@@ -75,7 +76,7 @@ SoftWareReBuild/
 ```bat
 python main.py                 :: 启动（带控制台）
 python tools\make_demo.py      :: 重新生成 demo/demo.package 与 demo/demo_res
-python tools\make_changelog.py :: 根据 ly/changelog.py 生成根目录 CHANGELOG.md
+python tools\make_changelog.py :: 生成根目录 CHANGELOG.md 与 更新说明.md
 python tests\test_pck.py       :: PCK0 读写闭环
 python tests\test_features.py  :: DDS / 换装 / 备份 / 记录
 build.bat                      :: PyInstaller 打包到 dist\LYPackTool
@@ -114,8 +115,11 @@ python -m PyInstaller --noconfirm --clean LYPackTool.spec
     模型可能分布在 `obj_char_b/g`、`obj_weapon`、`obj_other`、`obj_npc` 等包，
     写盘按目标包分组。还原窗口把 `obj_other` / `obj_npc` 都归入“坐骑”。
 13. **版本更新日志只改 `ly/changelog.py`**，然后运行 `python tools\make_changelog.py`
-    生成根目录 `CHANGELOG.md`；不要把版本历史硬编码到界面里。发布前同步
-    `ly/version.py` 与 `version_info.txt` 的版本号。
+    生成根目录 `CHANGELOG.md`（内部详细版）与 `更新说明.md`（客户简版）；
+    不要把版本历史硬编码到界面里。日常功能更新 / bug 修复先写进 `PENDING`
+    暂存区，收到明确的发版指令后再合并成一个 `Release`，并同步
+    `ly/version.py` 与 `version_info.txt` 的版本号。客户版只写新增 / 修复，
+    不出现文件名、字段名和内部实现。
 14. **发布包用 `LYPackTool.spec`，不要再手写 PyInstaller 参数**。spec 里显式排除了
     开发目录、未使用的重型依赖和 Tcl/Tk 的示例 / 本地化 / 时区数据；新增运行时
     依赖时先确认它不会被 `EXCLUDES` 误伤，并检查 `dist\LYPackTool\` 体积。
