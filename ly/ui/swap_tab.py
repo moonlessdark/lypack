@@ -1008,15 +1008,21 @@ class SwapTab(tk.Frame):
         top = tk.Frame(outer, bg=c["surface"], highlightthickness=1,
                        highlightbackground=c["border"])
         top.pack(fill="x", pady=(0, px(10)))
-        tk.Label(top, text="游戏 res 目录", bg=c["surface"], fg=c["ink"],
-                 font=self.theme.font_bold).pack(side="left", padx=(px(14), px(6)),
-                                                 pady=px(10))
+        tk.Label(top, text="游戏 res 目录（…\\9yinjh\\res）", bg=c["surface"],
+                 fg=c["ink"], font=self.theme.font_bold).pack(
+                     side="left", padx=(px(14), px(6)), pady=px(10))
         info = tk.Label(top, text="ⓘ", bg=c["surface"], fg=c["muted"],
                         font=self.theme.font_small, cursor="hand2")
         info.pack(side="left", padx=(0, px(8)), pady=px(10))
-        ToolTip(info, "第一次修改某个模型包前会生成 orig_bak 原始备份；之后不再为每次应用复制整包。\n"
-                      "批量应用时每个包只写一次；换装记录可在“替换记录”中查看。\n"
-                      "模型包较大（3GB 级），首次修改前请确认磁盘空间。")
+        ToolTip(info, "请选择到游戏目录下的 res 层，例如 D:\\...\\9yinjh\\res；"
+                      "不要选客户端根目录或 res 内的子目录。\n"
+                      "换装写入 res\\lypack_override.package 优先加载覆盖包，"
+                      "3GB 级原始模型包不会被修改。\n"
+                      "首次启用会备份 packages.ini 为 packages.ini.lypack_bak；"
+                      "每次重写前保留上一份覆盖包为 .restore_bak。\n"
+                      "批量应用合并写入一次覆盖包；换装记录可在“替换记录”中查看。\n"
+                      "恢复时删除覆盖包并还原 packages.ini，"
+                      "或在“恢复到最初状态”里撤销覆盖层。")
         self.res_var = tk.StringVar(value=self.config.get("res_dir", ""))
         tk.Entry(top, textvariable=self.res_var, state="readonly", bd=0,
                  readonlybackground=c["surface_alt"], fg=c["ink_soft"],
@@ -1230,7 +1236,7 @@ class SwapTab(tk.Frame):
         RoundButton(footer, self.theme, "清空清单", variant="ghost",
                     command=self._clear_pending).pack(side="left",
                                                      padx=(gap, 0))
-        self.pending_info = tk.Label(footer, text="应用时按包各写一次；首次生成原始备份",
+        self.pending_info = tk.Label(footer, text="应用时合并写入一次覆盖包，原始资源包不改动",
                                      bg=c["surface"], fg=c["muted"],
                                      font=self.theme.font_small)
         self.pending_info.pack(side="left", padx=(px(12), 0))
@@ -1346,9 +1352,10 @@ class SwapTab(tk.Frame):
             self.pending_toggle.configure(text="待修改清单 ▾")
         if count > 1:
             self.pending_info.configure(
-                text=f"共 {count} 项；应用时一次性写入，首次生成原始备份")
+                text=f"共 {count} 项；应用时合并写入一次覆盖包")
         else:
-            self.pending_info.configure(text="应用时一次性写入，首次生成原始备份")
+            self.pending_info.configure(
+                text="应用时合并写入一次覆盖包，原始资源包不改动")
 
     # ------------------------------------------------------------- 抽屉
     def _drawer_height(self) -> int:
@@ -1913,7 +1920,7 @@ class SwapTab(tk.Frame):
             return
         res = self.res_var.get().strip()
         if not res:
-            messagebox.showinfo("提示", "请先选择游戏 res 目录。", parent=self)
+            messagebox.showinfo("提示", "请先选择游戏 res 目录（…\\9yinjh\\res）。", parent=self)
             return
         res_dir = Path(res)
         if getattr(rec, "mode", "") == overlay.MODE:
@@ -2029,7 +2036,7 @@ class SwapTab(tk.Frame):
             return
         res = self.res_var.get().strip()
         if not res:
-            messagebox.showinfo("提示", "请先选择游戏 res 目录。", parent=self)
+            messagebox.showinfo("提示", "请先选择游戏 res 目录（…\\9yinjh\\res）。", parent=self)
             return
         pending = self.history.pending_records(res)
         if not pending:
@@ -2161,7 +2168,8 @@ class SwapTab(tk.Frame):
     # ------------------------------------------------------------- 数据
     def choose_res(self) -> None:
         initial = self.res_var.get() or (self.config.get("last_folder") or None)
-        path = filedialog.askdirectory(title="选择游戏 res 目录", initialdir=initial)
+        path = filedialog.askdirectory(
+            title="选择游戏 res 目录（…\\9yinjh\\res）", initialdir=initial)
         if path:
             self.res_var.set(path)
             self.config.set("res_dir", path)
@@ -2680,7 +2688,7 @@ class SwapTab(tk.Frame):
             return
         res = self.res_var.get().strip()
         if not res:
-            messagebox.showinfo("提示", "请先选择游戏 res 目录。", parent=self)
+            messagebox.showinfo("提示", "请先选择游戏 res 目录（…\\9yinjh\\res）。", parent=self)
             return
         res_dir = Path(res)
         groups = backup_util.restore_groups(res_dir)
@@ -3159,7 +3167,7 @@ class SwapTab(tk.Frame):
     def run_game(self) -> None:
         res = self.res_var.get().strip()
         if not res:
-            messagebox.showinfo("提示", "请先选择游戏 res 目录。", parent=self)
+            messagebox.showinfo("提示", "请先选择游戏 res 目录（…\\9yinjh\\res）。", parent=self)
             return
         base = Path(res)
         candidates = [
