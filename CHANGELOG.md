@@ -9,6 +9,14 @@
 
 ### 修复
 
+- ly/core/swapper.py 的整套外观武技始终同时执行动作表覆盖与 actioneffect.xml 默认 EffectItem 替换；此前动作表有内容时会跳过默认块，2005 金顶绵掌等玩家技能仍按服务器默认动作播放时看不到变化。
+- ly/core/swapper.py 新增 merge_style_payloads()：plan_batch 允许同批不同 style:* 记录共用 actioneffect.xml / skill_action_list.ini / skill_replace_action.ini，按 effect_patches 里的行 / 块键合并；只有两套风格改到同一行 / 块，或与 card-effect 等独占记录混用时才提示分次。
+- ly/core/effectplan.py 新增 style_line_map() / apply_style_lines()，与 revert_style_lines() 对称，用于按 段名|键 合并 ini 行。
+
+**2026-12-04**
+
+### 修复
+
 - ly/core/swapper.py 的覆盖层写入允许 effect_patches 涉及的 skill_action_list.ini / skill_replace_action.ini / actioneffect.xml 与已存在条目合并，不再因为上一个外观记录占用了动作表而拒绝写入。
 - ly/core/recover.py 恢复共享动作表时按记录里的行 / 块逐条回滚，文件仍被其他记录使用时写回部分恢复后的内容，而不是保留未回滚的旧值；同一行被多条记录占用时直接拒绝，避免互相覆盖。
 - ly/ui/swap_tab.py 应用前检查本次动作行是否已被其他记录占用，冲突时提示先恢复旧记录。

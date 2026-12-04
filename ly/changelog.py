@@ -75,6 +75,33 @@ PENDING: tuple[PendingChange, ...] = (
         date="2026-12-04",
         notes=(
             ("修复", (
+                "修复整套外观武技在部分武器上“动作表已修改、技能特效没变”"
+                "的问题；现在会同时替换默认技能特效块。",
+                "同一批应用多套不同外观武技时不再要求分次；共用的动作配置"
+                "与特效块会自动合并。",
+            )),
+        ),
+        sections=(
+            ("修复", (
+                "ly/core/swapper.py 的整套外观武技始终同时执行动作表覆盖与 "
+                "actioneffect.xml 默认 EffectItem 替换；此前动作表有内容时会"
+                "跳过默认块，2005 金顶绵掌等玩家技能仍按服务器默认动作播放时"
+                "看不到变化。",
+                "ly/core/swapper.py 新增 merge_style_payloads()：plan_batch "
+                "允许同批不同 style:* 记录共用 actioneffect.xml / "
+                "skill_action_list.ini / skill_replace_action.ini，按 "
+                "effect_patches 里的行 / 块键合并；只有两套风格改到同一行 / "
+                "块，或与 card-effect 等独占记录混用时才提示分次。",
+                "ly/core/effectplan.py 新增 style_line_map() / "
+                "apply_style_lines()，与 revert_style_lines() 对称，用于按"
+                " 段名|键 合并 ini 行。",
+            )),
+        ),
+    ),
+    PendingChange(
+        date="2026-12-04",
+        notes=(
+            ("修复", (
                 "修复应用第二套外观武技时提示“目标文件已在覆盖层中”的问题；"
                 "不同外观武技现在可以同时保留，恢复其中一项不会影响另一项。",
             )),

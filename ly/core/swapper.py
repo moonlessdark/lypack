@@ -52,6 +52,9 @@ from .backup import ensure_original, original_path
 from .effectplan import (
     ACTION_EFFECT_PATH,
     apply_style_effects,
+    apply_style_lines,
+    effect_blocks,
+    style_line_map,
     swap_card_effect,
 )
 from .modelplan import plan_model_pair
@@ -485,36 +488,37 @@ def _plan_effects(catalog: Catalog, original: ArtItem, target: ArtItem,
                 plan.packages.append(action_pkg)
         plan.effect_patches.extend(action_patches)
 
-        # 动作表不可用时退回旧方案：只把默认 EffectItem 的内容替换成外观块。
-        if not action_payloads:
-            hit = find_asset_exact(res, ACTION_EFFECT_PATH)
-            if hit is None:
+        # 动作表单独不够：它只决定客户端加载哪个动作段落，玩家技能仍可能按
+        # 服务器下发的默认动作播放（2005 金顶绵掌实测就是这样，只改动作表
+        # 游戏内没有变化）。因此始终再替换一次默认 EffectItem 的内容，
+        # 让 CS_ / wuji_ / fwz_ 任意分支都落到外观特效块。
+        hit = find_asset_exact(res, ACTION_EFFECT_PATH)
+        data = read_asset(res, ACTION_EFFECT_PATH) if hit is not None else None
+        if hit is None or data is None:
+            # 动作表已经改好时不重复报警；只有完全没有任何写入途径才提示。
+            if not action_payloads:
                 plan.unresolved.append(
-                    f"资源包中找不到 {ACTION_EFFECT_PATH}，无法应用整套外观武技。")
-            else:
-                data = read_asset(res, ACTION_EFFECT_PATH)
-                if data is None:
-                    plan.unresolved.append(
-                        f"无法读取 {ACTION_EFFECT_PATH}，无法应用整套外观武技。")
-                else:
-                    original_text = decode_text(data)
-                    text, changed, originals = apply_style_effects(
-                        original_text, plan.style_id, style=style)
-                    if changed:
-                        changed_any = True
-                        effect_pkg = Path(hit[0])
-                        plan.replacements.append(
-                            (ACTION_EFFECT_PATH, f"style:{plan.style_id}"))
-                        plan.payloads[norm_rel(ACTION_EFFECT_PATH)] = \
-                            encode_text_like(data, text)
-                        if effect_pkg not in plan.packages:
-                            plan.packages.append(effect_pkg)
-                        plan.effect_patches.append({
-                            "path": ACTION_EFFECT_PATH,
-                            "style": plan.style_id,
-                            "originals": originals,
-                            "original_sha1": hashlib.sha1(data).hexdigest(),
-                        })
+                    f"资源包中找不到或无法读取 {ACTION_EFFECT_PATH}，"
+                    "无法应用整套外观武技。")
+        else:
+            original_text = decode_text(data)
+            text, changed, originals = apply_style_effects(
+                original_text, plan.style_id, style=style)
+            if changed:
+                changed_any = True
+                effect_pkg = Path(hit[0])
+                plan.replacements.append(
+                    (ACTION_EFFECT_PATH, f"style:{plan.style_id}"))
+                plan.payloads[norm_rel(ACTION_EFFECT_PATH)] = \
+                    encode_text_like(data, text)
+                if effect_pkg not in plan.packages:
+                    plan.packages.append(effect_pkg)
+                plan.effect_patches.append({
+                    "path": ACTION_EFFECT_PATH,
+                    "style": plan.style_id,
+                    "originals": originals,
+                    "original_sha1": hashlib.sha1(data).hexdigest(),
+                })
 
         if not changed_any:
             plan.unresolved.append(
@@ -630,6 +634,136 @@ def plan_swap(catalog: Catalog, original: ArtItem, target: ArtItem,
                     effect_mode=effect_mode, mode=MODE_FILE)
 
 
+def _style_patch_for(plan: SwapPlan, key: str) -> dict | None:
+    """返回该计划里针对共享动作文件的回滚补丁。"""
+    for patch in plan.effect_patches:
+        if norm_rel(str(patch.get("path", ""))) == key:
+            return patch
+    return None
+
+
+def _plan_label(plan: SwapPlan) -> str:
+    return plan.original.label if plan.original else "?"
+
+
+def _merge_effect_blocks(
+    text: str, plans: list[SwapPlan], key: str
+) -> tuple[str, str]:
+    """把多个风格对 ``actioneffect.xml`` 不同块的新内容合并到原文件。"""
+    replacements: dict[str, tuple[str, str]] = {}
+    labels: dict[str, str] = {}
+    owners: dict[str, str] = {}
+    for plan in plans:
+        patch = _style_patch_for(plan, key)
+        payload = plan.payloads.get(key)
+        if patch is None or payload is None:
+            continue
+        new_blocks = effect_blocks(decode_text(payload))
+        for name, original_block in (patch.get("originals") or {}).items():
+            new_block = new_blocks.get(name)
+            if new_block is None:
+                return text, (
+                    f"外观武技「{plan.style_label or plan.style_id}」缺少 "
+                    f"{name} 特效块，无法自动合并。")
+            existing = replacements.get(name)
+            if existing is not None and (
+                    owners.get(name) != plan.style_id
+                    or existing[1] != new_block):
+                return text, (
+                    f"「{_plan_label(plan)}」与「{labels.get(name, '另一项')}」"
+                    f"都修改了动作特效 {name}，请分次应用。")
+            replacements[name] = (original_block, new_block)
+            labels.setdefault(name, _plan_label(plan))
+            owners.setdefault(name, plan.style_id)
+
+    for name, (original_block, new_block) in replacements.items():
+        if original_block not in text:
+            return text, f"动作特效原块 {name} 不在当前文件中，无法自动合并。"
+        text = text.replace(original_block, new_block, 1)
+    return text, ""
+
+
+def _merge_ini_lines(
+    text: str, plans: list[SwapPlan], key: str
+) -> tuple[str, str]:
+    """把多个风格对动作表不同行的新内容合并到原文件。"""
+    replacements: dict[str, str] = {}
+    labels: dict[str, str] = {}
+    owners: dict[str, str] = {}
+    for plan in plans:
+        patch = _style_patch_for(plan, key)
+        payload = plan.payloads.get(key)
+        if patch is None or payload is None:
+            continue
+        new_lines = style_line_map(decode_text(payload))
+        for line_key in (patch.get("originals") or {}):
+            new_line = new_lines.get(line_key)
+            if new_line is None:
+                return text, (
+                    f"外观武技「{plan.style_label or plan.style_id}」缺少 "
+                    f"{line_key} 行，无法自动合并。")
+            existing = replacements.get(line_key)
+            if existing is not None and (
+                    owners.get(line_key) != plan.style_id
+                    or existing != new_line):
+                return text, (
+                    f"「{_plan_label(plan)}」与「{labels.get(line_key, '另一项')}」"
+                    f"都修改了动作配置 {line_key}，请分次应用。")
+            replacements[line_key] = new_line
+            labels.setdefault(line_key, _plan_label(plan))
+            owners.setdefault(line_key, plan.style_id)
+    merged, _changed = apply_style_lines(text, replacements)
+    return merged, ""
+
+
+def merge_style_payloads(res: str | Path, plans: list[SwapPlan]) -> list[str]:
+    """合并同一批里不同外观风格对共享文件的修改。
+
+    这些计划的 payload 都基于规划时的同一份文件生成；这里按
+    ``effect_patches`` 里记录的 ``段名|键`` / ``EffectItem`` 名，把每个
+    风格实际改到的行或块叠加到原文件上，再把合并结果写回每个计划。
+    这样 2005 和 2022 等不同风格可以一次应用；只有两个风格改到同一个
+    行 / 块且内容不同时才需要分次。
+    """
+    groups: dict[str, list[SwapPlan]] = {}
+    for plan in plans:
+        for patch in plan.effect_patches:
+            key = norm_rel(str(patch.get("path", "")))
+            if key not in STYLE_EFFECT_PATHS or not plan.payloads.get(key):
+                continue
+            group = groups.setdefault(key, [])
+            if plan not in group:
+                group.append(plan)
+
+    conflicts: list[str] = []
+    for key, group in groups.items():
+        if len(group) < 2:
+            continue
+        patch_path = next(
+            str(patch.get("path", ""))
+            for plan in group
+            for patch in plan.effect_patches
+            if norm_rel(str(patch.get("path", ""))) == key)
+        original = read_asset(res, patch_path)
+        if original is None:
+            conflicts.append(f"无法读取共享动作文件：{patch_path}")
+            continue
+
+        text = decode_text(original)
+        if key.endswith(".xml"):
+            text, error = _merge_effect_blocks(text, group, key)
+        else:
+            text, error = _merge_ini_lines(text, group, key)
+        if error:
+            conflicts.append(error)
+            continue
+
+        data = encode_text_like(original, text)
+        for plan in group:
+            plan.payloads[key] = data
+    return conflicts
+
+
 def plan_batch(
     catalog: Catalog,
     pairs: list[tuple[ArtItem, ArtItem]],
@@ -669,20 +803,24 @@ def plan_batch(
                 break
             claims[dst_key] = src_key
             owner = owners.get(dst_key)
-            # 动作特效是共享文件（actioneffect / 技能动作表）：同一批多项
-            # 都基于同一份原文件生成新内容，最后只会保留一份。强制分次应用，
-            # 避免静默丢特效。例外：同一套外观武技生成的是同一份内容。
-            if dst_key in STYLE_EFFECT_PATHS and owner is not None:
-                same_style = (src_key.startswith("style:")
-                              and src_key == owner[1])
-                if not same_style:
-                    other = accepted[owner[0]]
-                    other_label = other.original.label if other.original else "另一项"
-                    conflict = (f"「{original.label} → {target.label}」与"
-                                f"「{other_label}」同一批都要修改动作特效，"
-                                "请分次应用。")
-                    break
-            if owner is not None and owner[1] != src_key:
+            # 动作特效是共享文件（actioneffect / 技能动作表）：不同外观
+            # 风格改的是不同技能 / 不同 EffectItem，可以按补丁里的行、块
+            # 自动合并；只有同一风格以外的其它模式（如 card-effect）或
+            # 真改到同一行时才需要分次应用。
+            mergeable_style = (dst_key in STYLE_EFFECT_PATHS
+                               and owner is not None
+                               and src_key.startswith("style:")
+                               and owner[1].startswith("style:"))
+            if (dst_key in STYLE_EFFECT_PATHS and owner is not None
+                    and not mergeable_style):
+                other = accepted[owner[0]]
+                other_label = other.original.label if other.original else "另一项"
+                conflict = (f"「{original.label} → {target.label}」与"
+                            f"「{other_label}」同一批都要修改动作特效，"
+                            "请分次应用。")
+                break
+            if (owner is not None and owner[1] != src_key
+                    and not mergeable_style):
                 other = accepted[owner[0]]
                 other_label = other.original.label if other.original else "另一项"
                 conflict = (f"「{original.label} → {target.label}」与"
@@ -697,6 +835,8 @@ def plan_batch(
             owners[dst_key] = (index, src_key)
 
     package = accepted[0].package if accepted else catalog.res_dir / OBJ_PACKAGE
+    if accepted:
+        conflicts.extend(merge_style_payloads(catalog.res_dir, accepted))
     return BatchPlan(package=package, plans=accepted, conflicts=conflicts)
 
 

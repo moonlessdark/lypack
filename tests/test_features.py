@@ -1986,6 +1986,201 @@ def test_style_action_override() -> None:
     print("style action override OK")
 
 
+def test_style_plan_keeps_default_effect_blocks() -> None:
+    """整套外观武技必须同时改动作表和默认特效块。
+
+    真实客户端里玩家技能仍可能按服务器下发的默认动作播放，只改
+    ``skill_action_list.ini`` 时 2005 金顶绵掌在游戏内看不到变化；
+    默认 ``EffectItem`` 的内容替换不能因为动作表可用就被跳过。
+    """
+    zhaoshi = (
+        "[CS_em_jdmz01]\n"
+        "1=jb_1h_01;0;20;-1;-1;1\n"
+        "\n[fwz_CS_em_jdmz01]\n"
+        "1=jb_1h_01;0;20;-1;-1;1\n"
+    )
+    action_list = (
+        "[action_list]\n"
+        "CS_em_jdmz01=skill_actionshow,CS_em_jdmz01;"
+        "wuji_CS_em_jdmz_actionshow,wuji_CS_em_jdmz01;"
+        "fwz_CS_em_jdmz_actionshow,fwz_CS_em_jdmz01\n"
+    )
+    replace_action = (
+        "[3942]\n"
+        "78821=201779,wuji_CS_em_jdmz01\n"
+    )
+    xml = (
+        "<Effect>\n"
+        '\t<EffectItem Name="CS_em_jdmz01" ActionEndDelete="false">\n'
+        '\t\t<SubEffect Type="1" Self="true" Model="CS_em_jdmz01_ysf"/>\n'
+        "\t</EffectItem>\n"
+        '\t<EffectItem Name="fwz_CS_em_jdmz01" ActionEndDelete="false">\n'
+        '\t\t<SubEffect Type="1" Self="true" Model="light_move_1380a_ys"/>\n'
+        "\t</EffectItem>\n"
+        "</Effect>\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        write_package(res / "share.package", [
+            WriteEntry(appearance.SKILL_ACTION_LIST_PATH,
+                       action_list.encode("gb18030")),
+            WriteEntry(appearance.SKILL_REPLACE_ACTION_PATH,
+                       replace_action.encode("gb18030")),
+        ])
+        write_package(res / "ini.package", [
+            WriteEntry(appearance.ZHAOSHI_PLAYER_PATH,
+                       zhaoshi.encode("gb18030")),
+            WriteEntry(effectplan.ACTION_EFFECT_PATH, xml.encode("utf-8")),
+        ])
+        clear_asset_index(res)
+
+        item = swapper.ArtItem(
+            key="card:649", name="冰晶莲华", qname="649",
+            category="饰品", subcategory="风物志", detail_type="腰部")
+        cat = swapper.Catalog(res_dir=res, items=[item], data_dir=res)
+        plan = swapper.plan_swap(
+            cat, item, item, effect_mode=swapper.style_mode("2005"))
+
+        assert not plan.unresolved, plan.unresolved
+        assert appearance.SKILL_ACTION_LIST_PATH.lower() in plan.payloads
+        assert appearance.SKILL_REPLACE_ACTION_PATH.lower() in plan.payloads
+        assert effectplan.ACTION_EFFECT_PATH.lower() in plan.payloads
+        assert {patch["path"].lower() for patch in plan.effect_patches} == {
+            appearance.SKILL_ACTION_LIST_PATH.lower(),
+            appearance.SKILL_REPLACE_ACTION_PATH.lower(),
+            effectplan.ACTION_EFFECT_PATH.lower(),
+        }
+
+        actions = decode_text(
+            plan.payloads[appearance.SKILL_ACTION_LIST_PATH.lower()])
+        assert "skill_actionshow,fwz_CS_em_jdmz01" in actions
+        blocks = effectplan.effect_blocks(
+            plan.payloads[effectplan.ACTION_EFFECT_PATH.lower()].decode("utf-8"))
+        assert "light_move_1380a_ys" in blocks["CS_em_jdmz01"]
+        clear_asset_index(res)
+    print("style plan keeps default effect blocks OK")
+
+
+def test_style_batch_merges_different_styles() -> None:
+    """同一批里的不同外观风格要自动合并共享动作文件，而不是要求分次。"""
+    zhaoshi = (
+        "[CS_em_jdmz01]\n1=jb_1h_01;0;20;-1;-1;1\n"
+        "\n[fwz_CS_em_jdmz01]\n1=jb_1h_01;0;20;-1;-1;1\n"
+        "\n[fwz_CS_em_ynjf01]\n1=jb_1h_01;0;20;-1;-1;1\n"
+    )
+    action_list = (
+        "[action_list]\n"
+        "CS_em_jdmz01=skill_actionshow,CS_em_jdmz01;"
+        "wuji_CS_em_jdmz_actionshow,wuji_CS_em_jdmz01;"
+        "fwz_CS_em_jdmz_actionshow,fwz_CS_em_jdmz01\n"
+        "CS_em_ynjf01=skill_actionshow,CS_em_ynjf01;"
+        "wuji_CS_em_ynjf_actionshow,wuji_CS_em_ynjf01;"
+        "fwz_CS_em_ynjf_actionshow,fwz_CS_em_ynjf01\n"
+    )
+    replace_action = (
+        "[3942]\n78821=201779,wuji_CS_em_jdmz01\n"
+        "[4000]\n90001=202770,wuji_CS_em_ynjf01\n"
+    )
+    xml = (
+        "<Effect>\n"
+        '\t<EffectItem Name="CS_em_jdmz01" ActionEndDelete="false">\n'
+        '\t\t<SubEffect Type="1" Self="true" Model="CS_em_jdmz01_ysf"/>\n'
+        "\t</EffectItem>\n"
+        '\t<EffectItem Name="fwz_CS_em_jdmz01" ActionEndDelete="false">\n'
+        '\t\t<SubEffect Type="1" Self="true" Model="light_move_1380a_ys"/>\n'
+        "\t</EffectItem>\n"
+        '\t<EffectItem Name="wuji_CS_em_ynjf01" ActionEndDelete="false">\n'
+        '\t\t<SubEffect Type="1" Self="true" Model="light_move_1134a_ys"/>\n'
+        "\t</EffectItem>\n"
+        '\t<EffectItem Name="fwz_CS_em_ynjf01" ActionEndDelete="false">\n'
+        '\t\t<SubEffect Type="1" Self="true" Model="light_move_1641_01"/>\n'
+        "\t</EffectItem>\n"
+        "</Effect>\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        write_package(res / "share.package", [
+            WriteEntry(appearance.SKILL_ACTION_LIST_PATH,
+                       action_list.encode("gb18030")),
+            WriteEntry(appearance.SKILL_REPLACE_ACTION_PATH,
+                       replace_action.encode("gb18030")),
+        ])
+        write_package(res / "ini.package", [
+            WriteEntry(appearance.ZHAOSHI_PLAYER_PATH,
+                       zhaoshi.encode("gb18030")),
+            WriteEntry(effectplan.ACTION_EFFECT_PATH, xml.encode("utf-8")),
+        ])
+        clear_asset_index(res)
+
+        jdmz = swapper.ArtItem(
+            key="card:649", name="冰晶莲华", qname="649",
+            category="饰品", subcategory="风物志", detail_type="腰部",
+            male_model="waist_a", female_model="waist_a")
+        ynjf = swapper.ArtItem(
+            key="card:1689", name="玉裁春", qname="1689",
+            category="饰品", subcategory="风物志", detail_type="腰部",
+            male_model="waist_b", female_model="waist_b")
+        cat = swapper.Catalog(res_dir=res, items=[jdmz, ynjf], data_dir=res)
+        batch = swapper.plan_batch(
+            cat, [(jdmz, jdmz), (ynjf, ynjf)],
+            effect_mode=swapper.EFFECT_MODE_STYLE)
+
+        assert not batch.conflicts, batch.conflicts
+        assert batch.style_ids == ["2005", "2021"]
+        effect_key = effectplan.ACTION_EFFECT_PATH.lower()
+        action_key = appearance.SKILL_ACTION_LIST_PATH.lower()
+        replace_key = appearance.SKILL_REPLACE_ACTION_PATH.lower()
+        # 合并结果要写回每个计划，覆盖层最后一次写入不会丢前一套风格。
+        assert batch.plans[0].payloads[effect_key] == \
+            batch.plans[1].payloads[effect_key]
+        assert batch.plans[0].payloads[action_key] == \
+            batch.plans[1].payloads[action_key]
+        assert batch.plans[0].payloads[replace_key] == \
+            batch.plans[1].payloads[replace_key]
+
+        blocks = effectplan.effect_blocks(
+            batch.plans[0].payloads[effect_key].decode("utf-8"))
+        assert "light_move_1380a_ys" in blocks["CS_em_jdmz01"]
+        assert "light_move_1641_01" in blocks["wuji_CS_em_ynjf01"]
+        actions = decode_text(batch.plans[0].payloads[action_key])
+        assert "skill_actionshow,fwz_CS_em_jdmz01" in actions
+        assert "skill_actionshow,fwz_CS_em_ynjf01" in actions
+        replace = decode_text(batch.plans[0].payloads[replace_key])
+        assert "78821=201779,fwz_CS_em_jdmz01" in replace
+        assert "90001=202770,fwz_CS_em_ynjf01" in replace
+
+        # 各自只记录自己改到的行；恢复其中一项不会撤销另一套风格。
+        own_patches = [
+            (plan.style_id, {patch["path"].lower() for patch in plan.effect_patches})
+            for plan in batch.plans]
+        assert own_patches == [
+            ("2005", {action_key, replace_key, effect_key}),
+            ("2021", {action_key, replace_key, effect_key}),
+        ]
+        first_patch = next(
+            patch for patch in batch.plans[0].effect_patches
+            if patch["path"].lower() == action_key)
+        reverted, changed = effectplan.revert_style_patch(actions, first_patch)
+        assert changed
+        assert "skill_actionshow,CS_em_jdmz01" in reverted
+        assert "skill_actionshow,fwz_CS_em_ynjf01" in reverted
+
+        first_xml_patch = next(
+            patch for patch in batch.plans[0].effect_patches
+            if patch["path"].lower() == effect_key)
+        reverted_xml, changed = effectplan.revert_style_patch(
+            batch.plans[0].payloads[effect_key].decode("utf-8"),
+            first_xml_patch)
+        assert changed
+        reverted_blocks = effectplan.effect_blocks(reverted_xml)
+        assert "light_move_1380a_ys" not in reverted_blocks["CS_em_jdmz01"]
+        assert "light_move_1641_01" in reverted_blocks["wuji_CS_em_ynjf01"]
+        clear_asset_index(res)
+    print("style batch merge OK")
+
+
 def test_merge_style_patches() -> None:
     """补充映射后再次应用时，应把旧记录里的原始块并进新记录。"""
     plan = swapper.SwapPlan(
@@ -2811,6 +3006,8 @@ def main() -> None:
     test_style_effect_xml()
     test_style_sword_2021()
     test_style_action_override()
+    test_style_plan_keeps_default_effect_blocks()
+    test_style_batch_merges_different_styles()
     test_merge_style_patches()
     test_dynamic_style_discovery()
     test_appearance_card_resolver()

@@ -223,7 +223,9 @@ python -m PyInstaller --noconfirm --clean LYPackTool.spec
       `<EffectItem Name="card649">`（`lianhua_ys01.dds` 莲花粒子）。
       换装时同步改写目标 `composite.ini` / `effectmodel.ini`，并把来源的
       `card<ID>` 动作特效复制成目标卡牌；换走时清空目标特效配置。
-      同一批多项都要改 `actioneffect.xml` 时强制分次应用，避免静默覆盖。
+      同一批多个外观风格修改 `actioneffect.xml` 时按 `EffectItem` 块 / ini 行
+      自动合并；只有两套风格改到同一块，或与 `card-effect` 这类没有分段
+      补丁的记录混用时才强制分次应用，避免静默覆盖。
       注意：冰晶莲华对应的“金顶绵掌”莲华风格还依赖游戏内“外观武技书”
       `book_fwz_CS_em_jdmz01`（`WuJiIndex=2005` → `fwz_CS_em_jdmz2005`）；
       武技学习/启用是角色服务器状态，客户端资源工具无法代替，只能在界面提示用户。
@@ -259,6 +261,13 @@ python -m PyInstaller --noconfirm --clean LYPackTool.spec
       动作段落完整触发；神箭九策的 `wuji_` / `hj_` / 空中式也一并覆盖。
       动作补丁按 ini 行（`段名|键`）回滚，只撤销本次改到的行；
       风格发现始终读原始资源包，避免覆盖层里的 `fwz_` / `fwz2_` 前缀互相污染。
+- [x] 外观武技组合与同批合并（2026-12-04）：动作级覆盖不能单独替代默认块
+      替换——玩家技能仍可能按服务器下发的默认动作播放，2005 金顶绵掌只改
+      动作表时游戏内没有变化。现在动作表与 `actioneffect.xml` 默认
+      `EffectItem` 始终同时写入；同一批不同风格共用动作表时，
+      `swapper.merge_style_payloads()` 按 `effect_patches` 的行 / 块键自动
+      合并，不再要求用户分次应用。只有两套风格改到同一行 / 块，或与
+      `card-effect` 这类没有分段补丁的记录混用时才提示分次。
 - [x] 多套外观选择（2026-12-04）：同一张卡可能解锁多套外观武技
       （`card:486` 盘龙腾焰弓 = 2006 龙焰 / 2019 墨渊；
       `card:386` 血杀刀法卡 = 2003 归觐 / 2020 雷狱）。特效选择窗口的外观

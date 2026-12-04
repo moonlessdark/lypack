@@ -108,6 +108,56 @@ def ini_line_key(section: str, key: str) -> str:
     return f"{str(section).strip().lower()}|{str(key).strip().lower()}"
 
 
+def style_line_map(text: str) -> dict[str, str]:
+    """按 ``段名|键`` 返回 ini 行（不含换行），用于合并多个外观补丁。"""
+    result: dict[str, str] = {}
+    section = ""
+    for raw in (text or "").splitlines():
+        line = raw.rstrip("\r\n")
+        stripped = line.strip().lstrip("\ufeff")
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1].strip()
+            continue
+        if (not stripped or stripped.startswith((";", "#", "//"))
+                or "=" not in line):
+            continue
+        key = line.partition("=")[0].strip()
+        result[ini_line_key(section, key)] = line
+    return result
+
+
+def apply_style_lines(
+    text: str, replacements: dict[str, str]
+) -> tuple[str, bool]:
+    """按 ``段名|键`` 把 ini 行替换成 ``replacements`` 里的新内容。
+
+    与 :func:`revert_style_lines` 对称：只改命中的行，保留文件其余内容
+    与换行风格，供同一批不同外观武技合并共用动作表时使用。
+    """
+    if not replacements:
+        return text, False
+
+    lines = text.splitlines(keepends=True)
+    section = ""
+    changed = False
+    for index, raw in enumerate(lines):
+        line = raw.rstrip("\r\n")
+        stripped = line.strip().lstrip("\ufeff")
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1].strip()
+            continue
+        if (not stripped or stripped.startswith((";", "#", "//"))
+                or "=" not in line):
+            continue
+        key = line.partition("=")[0].strip()
+        new_line = replacements.get(ini_line_key(section, key))
+        if new_line is None or new_line == line:
+            continue
+        lines[index] = new_line + raw[len(line):]
+        changed = True
+    return "".join(lines), changed
+
+
 def revert_style_lines(
     text: str, originals: dict[str, str]
 ) -> tuple[str, bool]:
