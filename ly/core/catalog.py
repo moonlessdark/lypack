@@ -477,21 +477,6 @@ class ModelPart:
 
 
 @dataclass
-class ModelRef:
-    """模型字段的真实来源，供“模型指向（alias）”精确改写。
-
-    真实客户端里同一个物品的模型可能来自 ``equipment.ini`` 自身、
-    ``itemartstatic.ini[ArtPack]`` 或 ``card.ini`` 的 ``MaleModelData``。
-    只有记录“表 / 段 / 键 / 原始值”才能改准一行，并在恢复时只回滚该行。
-    """
-
-    table: str
-    section: str
-    key: str
-    raw: str
-
-
-@dataclass
 class ArtItem:
     key: str
     name: str = ""
@@ -507,8 +492,6 @@ class ArtItem:
     male_icon: str = ""
     female_icon: str = ""
     parts: list[ModelPart] = field(default_factory=list)
-    # 每个性别实际命中的模型字段来源；alias 规划只改这里记录的段/键。
-    model_refs: dict[str, ModelRef] = field(default_factory=dict)
     # 换装筛选字段：category 决定“类型”，subcategory 决定“身份装/风物志”，
     # identity_group 承载身份装归属，detail_type 承载“细分”（武器类型 / 饰品部位）。
     category: str = ""
@@ -1223,8 +1206,8 @@ def _art_lookup(values: dict[str, str], art: dict[str, dict[str, str]],
                 section: str) -> tuple[str, dict[str, str]]:
     """返回实际命中的 ``itemartstatic`` 段名与字段。
 
-    ``ArtPack`` / ``QName`` / 段名依次尝试，保留命中键才能让 alias
-    精确改回同一个段；只返回字段字典会丢失这个信息。
+    ``ArtPack`` / ``QName`` / 段名依次尝试；保留命中键，方便外层
+    读取该段对应的模型字段。
     """
     for key in (values.get("ArtPack", ""), values.get("QName", ""), section):
         if not key:
@@ -1243,22 +1226,6 @@ def _art_fields(values: dict[str, str], art: dict[str, dict[str, str]],
 def _field(values: dict[str, str], art_fields: dict[str, str],
            names: tuple[str, ...]) -> str:
     return _find_key(values, names) or _find_key(art_fields, names)
-
-
-def _field_source(values: dict[str, str], art_fields: dict[str, str],
-                  names: tuple[str, ...]) -> tuple[str, str, str]:
-    """返回 ``(原始值, 来源表, 来源键)``；没有命中时返回空串。
-
-    来源表只区分 ``equipment`` 与 ``itemartstatic``，段名由调用方补上。
-    """
-    for source, table in ((values, "equipment"), (art_fields, "itemartstatic")):
-        lower = {k.lower(): (k, v) for k, v in source.items()}
-        for name in names:
-            if name.lower() in lower:
-                key, value = lower[name.lower()]
-                if value:
-                    return value, table, key
-    return "", "", ""
 
 
 def _composite_effect_name(res_dir: Path, raw_model: str) -> str:
@@ -1296,9 +1263,9 @@ def _build_equipment_items(res_dir: Path, equipment: dict[str, dict[str, str]],
         art_key, art_fields = _art_lookup(values, art, art_lower, section)
         qname = _find_key(values, ("QName", "Key", "ID")) or section
         kind = _field(values, art_fields, ("EquipType", "Type", "EquipKind"))
-        male_raw, male_table, male_key = _field_source(
+        male_raw = _field(
             values, art_fields, ("MaleModel", "Model", "EquipPath", "ModelPath"))
-        female_raw, female_table, female_key = _field_source(
+        female_raw = _field(
             values, art_fields, ("FemaleModel", "Model", "EquipPath", "ModelPath"))
         category, subcategory, identity_group = classify_equipment(
             kind, qname, section,
@@ -1338,16 +1305,6 @@ def _build_equipment_items(res_dir: Path, equipment: dict[str, dict[str, str]],
         parts = []
         if male_model or female_model:
             parts.append(ModelPart(kind, male_model, female_model))
-        model_refs: dict[str, ModelRef] = {}
-        for gender, raw, table, key in (
-                ("male", male_raw, male_table, male_key),
-                ("female", female_raw, female_table, female_key)):
-            if not raw or not table or not key:
-                continue
-            if table == "equipment":
-                model_refs[gender] = ModelRef(table, section, key, raw)
-            elif table == "itemartstatic" and art_key:
-                model_refs[gender] = ModelRef(table, art_key, key, raw)
         display_type = kind
         if category == CATEGORY_CLOTHING:
             display_type = f"身份装·{identity_group or '其他'}"
@@ -1364,7 +1321,6 @@ def _build_equipment_items(res_dir: Path, equipment: dict[str, dict[str, str]],
             sex=_find_key(values, ("NeedSex", "Sex", "Gender")),
             extra=values, male_model=male_model, female_model=female_model,
             male_icon=male_icon, female_icon=female_icon, parts=parts,
-            model_refs=model_refs,
             category=category, subcategory=subcategory,
             identity_group=identity_group, identity_tier=star_tier,
             source_section=section, missing_models=missing_models,
@@ -1592,22 +1548,11 @@ def _build_card_items(res_dir: Path, card: dict[str, dict[str, str]],
         female_data = values.get("FemaleModelData", "")
         male_raw = _model_data_pairs(male_data)
         female_raw = _model_data_pairs(female_data)
-        model_refs: dict[str, ModelRef] = {}
-        if male_data:
-            model_refs["male"] = ModelRef("card", section, "MaleModelData", male_data)
-        if female_data:
-            model_refs["female"] = ModelRef("card", section, "FemaleModelData", female_data)
         if not male_raw and not female_raw:
             male_fallback = _find_key(art_fields, ("MaleModel",))
             female_fallback = _find_key(art_fields, ("FemaleModel",))
             male_raw = [(label, male_fallback)]
             female_raw = [(label, female_fallback)]
-            if male_fallback and art_key:
-                model_refs["male"] = ModelRef(
-                    "itemartstatic", art_key, "MaleModel", male_fallback)
-            if female_fallback and art_key:
-                model_refs["female"] = ModelRef(
-                    "itemartstatic", art_key, "FemaleModel", female_fallback)
         model_effect = ""
         for _kind, raw_path in (*male_raw, *female_raw):
             if raw_path:
@@ -1707,7 +1652,6 @@ def _build_card_items(res_dir: Path, card: dict[str, dict[str, str]],
             icon=female_icon or male_icon, sex="",
             extra=values, male_model=male_model, female_model=female_model,
             male_icon=male_icon, female_icon=female_icon, parts=parts,
-            model_refs=model_refs,
             category=category, subcategory=subcategory,
             detail_type=detail_type,
             model_effect=model_effect,

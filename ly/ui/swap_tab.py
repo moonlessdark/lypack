@@ -869,8 +869,7 @@ class SwapTab(tk.Frame):
                 target_key=plan.target.key if plan.target else "",
                 target_label=plan.target.label if plan.target else "",
                 replacements=list(plan.replacements),
-                effect_patches=plan.effect_patches,
-                model_patches=list(plan.model_patches))
+                effect_patches=plan.effect_patches)
             for other, names in recover.find_conflicts(probe, records):
                 shown = "、".join(names[:3])
                 if len(names) > 3:
@@ -1830,92 +1829,6 @@ class SwapTab(tk.Frame):
         if src is None and dst is None:
             messagebox.showinfo("提示", "记录中的装备已不在当前数据里。", parent=self)
 
-    def _restore_alias_history_record(self, res_dir: Path,
-                                      rec: SwapRecord) -> None:
-        """恢复一条模型指向记录：只回滚它改过的 ini 行。"""
-        packages = recover.record_packages(res_dir, rec)
-        if not packages:
-            messagebox.showerror(
-                "资源包不存在",
-                "记录涉及的数据表在当前资源包里找不到，无法恢复。",
-                parent=self)
-            return
-        conflicts = recover.find_conflicts(
-            rec, self.history.current_records(res_dir))
-        if conflicts:
-            lines = []
-            for other, conflict_names in conflicts[:6]:
-                shown = "、".join(conflict_names[:3])
-                if len(conflict_names) > 3:
-                    shown += " 等"
-                lines.append(
-                    f"  · {other.source_label or other.source_key}：{shown}")
-            if len(conflicts) > 6:
-                lines.append("  · …")
-            messagebox.showwarning(
-                "数据行被其他记录占用",
-                "以下装备的换装记录也修改了这些数据行：\n"
-                + "\n".join(lines) +
-                "\n\n单独恢复会破坏它们的外观，已停止操作。\n"
-                "请先恢复这些记录，再恢复当前项。", parent=self)
-            return
-        if not self._require_game_closed():
-            return
-
-        labels = [recover.patch_label(patch)
-                  for patch in rec.model_patches]
-        preview = "\n".join(f"  · {label}" for label in labels[:8])
-        if len(labels) > 8:
-            preview += f"\n  · …共 {len(labels)} 个数据行"
-        sources = "、".join(pkg.name for pkg in packages)
-        if not messagebox.askyesno(
-                "恢复这一项",
-                f"将把「{rec.source_label or rec.source_key}」恢复为原始外观：\n\n"
-                f"{preview}\n\n"
-                f"数据来源：{sources}\n"
-                "只回滚这些 ini 数据行，不覆盖整个数据表；"
-                "其他装备的修改保持不变。\n"
-                "恢复前会覆盖保存 <包名>.restore_bak 安全快照，"
-                "完成后会清除这件装备的换装记录。\n\n"
-                "是否继续？",
-                parent=self):
-            return
-
-        for package in packages:
-            self._close_archive_package(package)
-        self.status.start_progress(self._cancel)
-
-        def work(progress):
-            return recover.restore_record_in_res(
-                res_dir, rec, progress=progress)
-
-        def done(result: recover.RestoreResult) -> None:
-            label = rec.source_label or rec.source_key
-            self.status.stop_progress(
-                f"已恢复「{label}」（{len(result.restored)} 个数据行）")
-            self.history.remove(res_dir, rec.source_key)
-            self._refresh_history()
-            self.history_info.configure(text=f"已恢复：{label}")
-            extra = (f"\n已保存还原前安全快照：{result.safety.name}"
-                     if result.safety is not None else "")
-            source_names = "、".join(
-                p.name for p in (result.sources or [result.source]))
-            messagebox.showinfo(
-                "恢复完成",
-                f"已把「{label}」恢复为原始外观。\n"
-                f"数据来源：{source_names}\n"
-                f"回滚 {len(result.restored)} 个数据行，其他修改保持不变。"
-                f"{extra}\n\n"
-                "将自动重新加载装备数据，避免继续使用恢复前的模型路径。",
-                parent=self)
-            # 恢复改的是 card.ini / itemartstatic.ini；内存里的 ArtItem 仍是
-            # 恢复前的模型路径，不重新加载会把下一次文件替换写进旧目录。
-            self.load_data()
-
-        self._task = BackgroundTask(
-            self, work, on_done=done, on_error=self._error,
-            on_progress=self.status.update_progress).start()
-
     def _restore_overlay_history_record(self, res_dir: Path,
                                         rec: SwapRecord) -> None:
         """恢复一条覆盖层记录：只删除覆盖包里的条目，原始包不动。"""
@@ -2005,9 +1918,6 @@ class SwapTab(tk.Frame):
         res_dir = Path(res)
         if getattr(rec, "mode", "") == overlay.MODE:
             self._restore_overlay_history_record(res_dir, rec)
-            return
-        if getattr(rec, "model_patches", None):
-            self._restore_alias_history_record(res_dir, rec)
             return
         names = recover.entry_names(rec)
         packages: dict[Path, list[str]] = {}
@@ -2165,8 +2075,7 @@ class SwapTab(tk.Frame):
             return
         batch = swapper.plan_batch(
             self.catalog, pairs, gender=self._gender_key(),
-            part_scope=self._part_scope(), effect_modes=modes,
-            prefer_alias=False)
+            part_scope=self._part_scope(), effect_modes=modes)
         if batch.conflicts:
             messagebox.showerror(
                 "无法重新应用", "\n\n".join(batch.conflicts[:6]), parent=self)
@@ -2222,8 +2131,7 @@ class SwapTab(tk.Frame):
                     done_records.append(rec)
                 entries.append((plan.original, plan.target, count,
                                 plan.replacements, plan.effect_patches,
-                                plan.effect_mode, plan.model_patches,
-                                plan.mode))
+                                plan.effect_mode, plan.mode))
                 names = {p.name for p in plan.packages}
                 for pkg, _dst, _src, _data in plan.additions:
                     names.add(Path(pkg).name)
@@ -2568,7 +2476,7 @@ class SwapTab(tk.Frame):
             return
         batch = swapper.plan_batch(catalog, pairs, gender=self._gender_key(),
                                    part_scope=part_scope,
-                                   effect_modes=modes, prefer_alias=False)
+                                   effect_modes=modes)
         self._merge_existing_style_patches(catalog, batch)
         if batch.conflicts:
             messagebox.showerror("无法同时修改", "\n\n".join(batch.conflicts),
@@ -2578,24 +2486,6 @@ class SwapTab(tk.Frame):
             return
         if not batch.plans:
             messagebox.showinfo("提示", "没有可执行的修改。", parent=self)
-            return
-        active_records = self.history.mapping(catalog.res_dir)
-        alias_over_records = [
-            plan.original.label for plan in batch.plans
-            if plan.original is not None
-            and active_records.get(plan.original.key) is not None
-            and (plan.mode == swapper.MODE_ALIAS
-                 or getattr(active_records.get(plan.original.key),
-                            "model_patches", None))]
-        if alias_over_records:
-            labels = "、".join(alias_over_records[:5])
-            messagebox.showwarning(
-                "需要先恢复旧外观",
-                f"以下装备已有模型指向或换装记录：\n  · {labels}\n\n"
-                "模型指向不能叠加在旧记录上，否则恢复时会把旧记录一起清掉、"
-                "但旧模型文件仍然保留。\n\n"
-                "请先在“替换记录”里恢复这些装备，再应用新的模型指向。",
-                parent=self)
             return
         style_plans = [p for p in batch.plans
                        if swapper.is_style_mode(p.effect_mode)]
@@ -2646,17 +2536,6 @@ class SwapTab(tk.Frame):
             detail += "\n本次特效处理：\n" + "\n".join(mode_lines[:12])
             if len(mode_lines) > 12:
                 detail += f"\n  · …另有 {len(mode_lines) - 12} 项"
-        fast_plans = [p for p in batch.plans
-                      if p.mode == swapper.MODE_ALIAS]
-        if fast_plans:
-            detail += (f"\n快速模式（模型指向）：{len(fast_plans)} 项，"
-                       "只修改数据表里的模型引用，不复制模型文件。")
-        file_reasons = list(dict.fromkeys(
-            p.mode_reason for p in batch.plans
-            if p.mode == swapper.MODE_FILE and p.mode_reason))
-        if file_reasons:
-            detail += ("\n以下项按文件替换执行："
-                       + "；".join(file_reasons[:3]))
         warnings = list(dict.fromkeys(
             warning for p in batch.plans for warning in p.warnings))
         if warnings:
@@ -2756,8 +2635,7 @@ class SwapTab(tk.Frame):
                 f"替换完成（{len(applied)} 项 / {total} 个资源）")
             if applied:
                 entries = [(plan.original, plan.target, n, plan.replacements,
-                            plan.effect_patches, plan.effect_mode,
-                            plan.model_patches, plan.mode)
+                            plan.effect_patches, plan.effect_mode, plan.mode)
                            for plan, n in applied
                            if plan.original is not None and plan.target is not None]
                 entry_packages = []
@@ -2790,12 +2668,6 @@ class SwapTab(tk.Frame):
             messagebox.showinfo("替换完成",
                                 "\n".join(log[:24]) or "没有可替换的资源。",
                                 parent=self)
-            # 模型指向会改数据表；重新加载后，紧接着的文件替换/恢复才会
-            # 使用新的模型路径，而不是启动时缓存的旧路径。
-            if any(plan.mode == swapper.MODE_ALIAS for plan, _n in applied):
-                self.action_info.configure(text="模型指向已写入，正在重新加载数据…")
-                self.load_data()
-
         self._task = BackgroundTask(self, work, on_done=done, on_error=self._error,
                                     on_progress=self.status.update_progress).start()
 

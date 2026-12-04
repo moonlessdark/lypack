@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import backup as backup_util
-from . import backupmeta, effectplan, iniedit, overlay, transaction
+from . import backupmeta, effectplan, overlay, transaction
 from .history import SwapRecord
 from .pck import PckPackage, WriteEntry, rewrite_package
 from .respaths import (
@@ -52,29 +52,12 @@ def _norm(name: str) -> str:
     return (name or "").replace("/", "\\").lower()
 
 
-def _patch_key(patch: dict) -> str:
-    return (f"{_norm(str(patch.get('path', '')))}|"
-            f"{str(patch.get('section', '')).lower()}|"
-            f"{str(patch.get('key', '')).lower()}")
-
-
-def patch_label(patch: dict) -> str:
-    path = Path(str(patch.get("path", ""))).name
-    return f"{path} [{patch.get('section')}/{patch.get('key')}]"
-
-
 def record_packages(res_dir: str | Path, record: SwapRecord) -> list[Path]:
-    """返回一条换装记录涉及的全部资源包（模型条目 + alias 数据表）。"""
+    """返回一条换装记录涉及的全部资源包。"""
     res_dir = Path(res_dir)
     packages: list[Path] = []
     for dst, _src in record.replacements:
         hit = find_asset_exact(res_dir, dst)
-        if hit is not None:
-            package = Path(hit[0])
-            if package not in packages:
-                packages.append(package)
-    for patch in getattr(record, "model_patches", []):
-        hit = find_asset_exact(res_dir, str(patch.get("path", "")))
         if hit is not None:
             package = Path(hit[0])
             if package not in packages:
@@ -92,17 +75,6 @@ def entry_names(record: SwapRecord) -> list[str]:
             continue
         seen.add(key)
         names.append(dst)
-    # 覆盖层 alias 记录只保存数据表补丁；把数据表本身也算作记录涉及的条目，
-    # 否则恢复时找不到要删除的覆盖文件。旧版 alias 记录另有专用恢复分支。
-    for patch in getattr(record, "model_patches", []) or []:
-        if not isinstance(patch, dict):
-            continue
-        path = str(patch.get("path", ""))
-        key = _norm(path)
-        if not key or key in seen:
-            continue
-        seen.add(key)
-        names.append(path)
     return names
 
 
@@ -165,12 +137,10 @@ def outside_record(res_dir: str | Path, record: SwapRecord,
                     if outside(dst)]
     patches = [patch for patch in record.effect_patches
                if outside(str(patch.get("path", "")))]
-    model_patches = [patch for patch in getattr(record, "model_patches", [])
-                     if outside(str(patch.get("path", "")))]
-    if not replacements and not patches and not model_patches:
+    if not replacements and not patches:
         return None
     return replace(record, replacements=replacements,
-                   effect_patches=patches, model_patches=model_patches)
+                   effect_patches=patches)
 
 
 def _claims(record: SwapRecord) -> dict[str, set[str] | None]:
@@ -200,10 +170,6 @@ def _claims(record: SwapRecord) -> dict[str, set[str] | None]:
             claims[key] = set(blocks)
         elif claims[key] is not None:
             claims[key].update(blocks)
-    for patch in getattr(record, "model_patches", []):
-        key = _patch_key(patch)
-        if key:
-            claims[key] = None
     return claims
 
 
@@ -219,8 +185,6 @@ def find_conflicts(
     返回 ``[(冲突记录, 冲突条目名), ...]``。
     """
     display = {_norm(name): name for name in entry_names(record)}
-    for patch in getattr(record, "model_patches", []):
-        display.setdefault(_patch_key(patch), patch_label(patch))
     wanted = _claims(record)
     conflicts: list[tuple[SwapRecord, list[str]]] = []
     for other in current_records:
@@ -258,10 +222,6 @@ def restore_record(
     - 两边都不存在的条目（当年就未写入）会记入 ``skipped``；
     - 当前包有、原始备份没有的条目无法确定原样，直接报错且不写入。
     """
-    if getattr(record, "model_patches", None):
-        raise RecoverError(
-            "模型指向记录请使用 restore_record_in_res()，"
-            "它会按数据表所在包自动定位。")
     return _restore_package(
         Path(package), record, names or entry_names(record),
         progress=progress, should_cancel=should_cancel,
@@ -397,124 +357,6 @@ def _restore_package(
                          restored=restored, skipped=skipped, sources=[source])
 
 
-def _restore_alias_record_in_res(
-    res_dir: str | Path,
-    record: SwapRecord,
-    *,
-    progress: Callable[[int, int, str], None] | None = None,
-    should_cancel: Callable[[], bool] | None = None,
-    level: int = 6,
-    on_snapshot: Callable[[Path], None] | None = None,
-) -> RestoreResult:
-    """按 alias 记录只回滚它改过的 ini 行。
-
-    先打开所有包校验当前值，再统一保存安全快照、生成临时包、事务提交；
-    任何一行当前值已被外部修改时整体拒绝，不会出现“恢复一半”。
-    """
-    res_dir = Path(res_dir)
-    patches = list(getattr(record, "model_patches", []) or [])
-    if not patches:
-        raise RecoverError("这条模型指向记录没有可恢复的数据行。")
-    if record.replacements:
-        raise RecoverError(
-            "该记录同时包含模型指向和文件替换，请先恢复文件替换部分。")
-
-    by_path: dict[str, list[dict]] = {}
-    for patch in patches:
-        path = str(patch.get("path", ""))
-        if not path:
-            raise RecoverError("模型指向记录缺少数据表路径。")
-        by_path.setdefault(path, []).append(patch)
-
-    payloads: list[tuple[Path, int, bytes]] = []
-    packages: list[Path] = []
-    opened: dict[Path, PckPackage] = {}
-    try:
-        for path, path_patches in by_path.items():
-            hit = find_asset_exact(res_dir, path)
-            if hit is None:
-                raise RecoverError(f"找不到数据表：{path}")
-            package = Path(hit[0])
-            if package not in packages:
-                packages.append(package)
-            pkg = opened.get(package)
-            if pkg is None:
-                pkg = PckPackage.open(package)
-                opened[package] = pkg
-            entries = {_norm(e.name): e for e in pkg.entries}
-            entry = entries.get(_norm(path))
-            if entry is None:
-                raise RecoverError(f"包内数据表不存在：{package.name} :: {path}")
-            current = pkg.read_entry(entry)
-            try:
-                new_data = iniedit.revert_patches(current, path_patches)
-            except iniedit.IniPatchError as exc:
-                raise RecoverError(
-                    f"{package.name} 的数据表已被其他修改，已停止恢复：\n{exc}"
-                ) from exc
-            payloads.append((package, entry.index, new_data))
-    finally:
-        for pkg in opened.values():
-            pkg.close()
-
-    if not payloads:
-        raise RecoverError("没有可恢复的数据行。")
-
-    safeties: list[Path] = []
-    for package in packages:
-        safety = backup_util.create_safety(package)
-        if safety is None:
-            raise RecoverError(
-                f"无法保存还原前安全快照：{package.name}，已停止恢复。")
-        safeties.append(safety)
-        if on_snapshot is not None:
-            on_snapshot(safety)
-
-    txn_items: list[tuple[Path, Path]] = []
-    temps: list[Path] = []
-    try:
-        for package in packages:
-            pkg = PckPackage.open(package)
-            try:
-                repl_map = {
-                    entry_index: data
-                    for pkg_path, entry_index, data in payloads
-                    if pkg_path == package
-                }
-                tmp = transaction.new_path(package)
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError as exc:
-                    raise RecoverError(
-                        f"无法清理旧临时包 {tmp.name}：{exc}") from exc
-                rewrite_package(
-                    pkg, repl_map, level=level, progress=progress,
-                    stage=getattr(progress, "stage", None),
-                    should_cancel=should_cancel,
-                    dest=tmp, replace=False)
-                temps.append(tmp)
-                txn_items.append((package, tmp))
-            finally:
-                pkg.close()
-        txn = transaction.PackageTransaction(res_dir, txn_items)
-        txn.commit(progress=progress, should_cancel=should_cancel)
-    except Exception:
-        for tmp in temps:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
-        raise
-
-    for package in packages:
-        backupmeta.record_written(package)
-    clear_asset_index(res_dir)
-    return RestoreResult(
-        source=packages[0], safety=safeties[0] if safeties else None,
-        restored=[patch_label(patch) for patch in patches],
-        sources=packages)
-
-
 def record_is_overlay(res_dir: str | Path, record: SwapRecord) -> bool:
     """判断记录是否为优先加载覆盖层记录。
 
@@ -523,9 +365,6 @@ def record_is_overlay(res_dir: str | Path, record: SwapRecord) -> bool:
     """
     if getattr(record, "mode", "") == overlay.MODE:
         return True
-    if getattr(record, "model_patches", None):
-        # 旧版 alias 记录必须回滚原始数据表，不能按覆盖层处理。
-        return False
     names = {_norm(name) for name in entry_names(record)}
     if not names:
         return False
@@ -687,10 +526,6 @@ def restore_record_in_res(
         return _restore_overlay_record_in_res(
             res_dir, record, progress=progress, should_cancel=should_cancel,
             keep_records=keep_records)
-    if getattr(record, "model_patches", None):
-        return _restore_alias_record_in_res(
-            res_dir, record, progress=progress, should_cancel=should_cancel,
-            level=level, on_snapshot=on_snapshot)
     names = entry_names(record)
     if not names:
         raise RecoverError("这条换装记录没有可恢复的包内条目。")

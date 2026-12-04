@@ -32,8 +32,9 @@ RESTORE_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("服装女", ("obj_char_g.package",)),
     ("武器", ("obj_weapon.package",)),
     ("坐骑", ("obj_other.package", "obj_npc.package")),
-    # alias 只改 share.package 里的模型字段；单独归组，避免混在“其他”里。
-    ("模型指向", ("share.package",)),
+    # 旧版文件替换可能改 share.package 里的模型字段或特效数据表；
+    # 单独归组，避免混在“其他”里。
+    ("数据表", ("share.package",)),
 )
 
 

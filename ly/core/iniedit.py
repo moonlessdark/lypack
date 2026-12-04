@@ -1,6 +1,6 @@
 """按“段 / 键”精确修改 ini，并保留原编码与换行。
 
-alias 模式只改模型字段所在的那一行，不能为了改一个 ``MaleModel`` 把整个
+只改模型字段所在的那一行，不能为了改一个 ``MaleModel`` 把整个
 ``equipment.ini`` / ``card.ini`` 重新编码写回。这里采用“按行字节替换”：
 
 - 未修改的行原样保留，字节完全不变；
@@ -40,7 +40,7 @@ class LineInfo:
 
 @dataclass
 class IniIndex:
-    """一次扫描得到的只读索引，供批量 alias 规划 O(1) 查询。"""
+    """一次扫描得到的只读索引，供批量按段/键查询。"""
 
     values: dict[tuple[str, str], str]
     lines: dict[tuple[str, str], str]

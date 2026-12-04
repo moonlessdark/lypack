@@ -20,7 +20,7 @@ _META_TMP = tempfile.mkdtemp(prefix="lypack_test_meta_")
 os.environ["LYPACK_CACHE_DIR"] = _CACHE_TMP
 os.environ["LYPACK_META_DIR"] = _META_TMP
 
-from ly.core import (aliasplan, appearance, backup, backupmeta, effectplan,
+from ly.core import (appearance, backup, backupmeta, effectplan,
                      iniedit, overlay, recover, styleplan, swapper,
                      transaction)  # noqa: E402
 from ly.core import catalog as catalog_mod  # noqa: E402
@@ -1641,7 +1641,7 @@ def test_wudao_catalog_hidden() -> None:
         print("wudao catalog hidden OK")
 
 
-def test_weapon_effect_alias() -> None:
+def test_weapon_model_mapping() -> None:
     """card.ini 只给逻辑名时，按 playerweapon 的 Model= 映射到真实模型。"""
     with tempfile.TemporaryDirectory() as td:
         res = Path(td) / "res"
@@ -1689,7 +1689,7 @@ def test_weapon_effect_alias() -> None:
         assert resolve_model_path(res, "sword_card_039", "Weapon") == (
             r"res\obj\weapon\sword_card_068\sword_card_068.xmod")
         clear_asset_index(res)
-        print("weapon effect alias OK")
+        print("weapon model mapping OK")
 
 
 def test_accessories() -> None:
@@ -2736,165 +2736,6 @@ def test_iniedit_patch() -> None:
     print("iniedit patch OK")
 
 
-def test_alias_compose() -> None:
-    """alias 合成：目标缺部件保留当前，仅衣服/仅头部只改对应部件。"""
-    src = ("Hat,obj\\char\\g_f1\\g_h;Cloth,obj\\char\\g_f1\\g_c;"
-           "Pants,obj\\char\\g_f1\\g_p;Shoes,obj\\char\\g_f1\\g_s")
-    dst = ("Cloth,obj\\char\\g_f2\\g_c;Pants,obj\\char\\g_f2\\g_p;"
-           "Shoes,obj\\char\\g_f2\\g_s")
-    both = aliasplan.compose_model_data(src, dst)
-    assert both == (
-        "Hat,obj\\char\\g_f1\\g_h;Cloth,obj\\char\\g_f2\\g_c;"
-        "Pants,obj\\char\\g_f2\\g_p;Shoes,obj\\char\\g_f2\\g_s"), both
-    assert aliasplan.compose_model_data(src, dst, "body") == both
-    assert aliasplan.compose_model_data(src, dst, "head") == src
-    assert aliasplan.compose_model_data(
-        "obj\\char\\b_a\\b_a", "obj\\char\\b_b\\b_b") == "obj\\char\\b_b\\b_b"
-    print("alias compose OK")
-
-
-def test_card_clothing_alias_disabled() -> None:
-    """风物志服装改 card.ini 不影响实机外观，必须回退文件替换。"""
-    src = swapper.ArtItem(
-        key="c1", name="源服装", category="服装",
-        subcategory=catalog_mod.SUB_CARD_CLOTHING,
-        male_model="m1", female_model="f1")
-    dst = swapper.ArtItem(
-        key="c2", name="目标服装", category="服装",
-        subcategory=catalog_mod.SUB_CARD_CLOTHING,
-        male_model="m2", female_model="f2")
-    assert not swapper._alias_supported(src, dst)
-    cat = swapper.Catalog(res_dir=Path("."), data_dir=Path("."),
-                          items=[src, dst])
-    assert swapper.plan_alias(cat, src, dst) is None
-    identity = swapper.ArtItem(
-        key="i1", name="身份装", category="服装", subcategory="身份装",
-        male_model="m3", female_model="f3")
-    assert swapper._alias_supported(identity, identity)
-    print("card clothing alias disabled OK")
-
-
-def test_alias_stale_catalog_rejected() -> None:
-    """alias 恢复后若未重新加载，旧 ArtItem 路径不能继续用于文件替换。"""
-    with tempfile.TemporaryDirectory() as td:
-        res = Path(td) / "res"
-        shutil.copytree(DEMO_RES, res)
-        clear_asset_index(res)
-        cat = catalog_mod.load_catalog(res)
-        src = cat.find_by_key("qingyishan")
-        dst = cat.find_by_key("feixue")
-        assert src is not None and dst is not None and src.model_refs
-
-        ctx = aliasplan.AliasContext(cat)
-        assert aliasplan.stale_items(ctx, [src]) == []
-
-        # 模拟“加载后恢复 alias”：内存里仍是旧值，数据表已经变了。
-        ref = next(iter(src.model_refs.values()))
-        ref.raw = ref.raw + "_stale"
-        assert aliasplan.stale_items(ctx, [src]) == [src.label]
-
-        batch = swapper.plan_batch(cat, [(src, dst)], prefer_alias=True)
-        assert batch.conflicts, batch.conflicts
-        assert "重新加载" in batch.conflicts[0], batch.conflicts
-    print("alias stale catalog rejected OK")
-
-
-def test_alias_swap_and_restore() -> None:
-    """alias 只改数据表，不写模型包；按记录恢复只回滚对应行。"""
-    with tempfile.TemporaryDirectory() as td:
-        res = Path(td) / "res"
-        shutil.copytree(DEMO_RES, res)
-        clear_asset_index(res)
-        cat = catalog_mod.load_catalog(res)
-        src = cat.find_by_key("qingyishan")
-        dst = cat.find_by_key("feixue")
-        assert src is not None and dst is not None
-
-        batch = swapper.plan_batch(cat, [(src, dst)], prefer_alias=True)
-        assert not batch.conflicts, batch.conflicts
-        plan = batch.plans[0]
-        assert plan.mode == swapper.MODE_ALIAS
-        assert len(plan.model_patches) == 1
-        assert plan.model_patches[0]["path"].endswith("itemartstatic.ini")
-
-        obj_before = read_asset(res, r"res\obj\char\g_qingyi\g_qingyi.xmod")
-        applied, _log = swapper.apply_batch(
-            cat, batch, backup=True, write_mode="file")
-        assert applied and applied[0][1] == 1
-        ini_text = read_asset(
-            res, r"res\share\item\itemartstatic.ini").decode("gbk")
-        assert "FemaleModel=res\\obj\\char\\g_feixue\\g_feixue.xmod" in ini_text
-        assert read_asset(
-            res, r"res\obj\char\g_qingyi\g_qingyi.xmod") == obj_before
-        assert not list(res.glob("*.lypack_*"))
-        assert not (res / transaction.JOURNAL_NAME).exists()
-
-        record = SwapRecord(
-            source_key=src.key, source_label=src.label,
-            target_key=dst.key, target_label=dst.label,
-            replacements=[], model_patches=plan.model_patches,
-            mode="alias", packages=[p.name for p in plan.packages])
-        assert not recover.find_conflicts(record, [record])
-        result = recover.restore_record_in_res(res, record)
-        assert result.restored
-        ini_text = read_asset(
-            res, r"res\share\item\itemartstatic.ini").decode("gbk")
-        assert "FemaleModel=res\\obj\\char\\g_qingyi\\g_qingyi.xmod" in ini_text
-        assert not list(res.glob("*.lypack_*"))
-        assert not (res / transaction.JOURNAL_NAME).exists()
-        print("alias swap + record restore OK")
-
-
-def test_alias_file_batch_transaction() -> None:
-    """同一批 alias + 文件替换跨两个包写入时，两个包都必须提交。"""
-    with tempfile.TemporaryDirectory() as td:
-        res = Path(td) / "res"
-        shutil.copytree(DEMO_RES, res)
-        clear_asset_index(res)
-        cat = catalog_mod.load_catalog(res)
-        src = cat.find_by_key("qingyishan")
-        dst = cat.find_by_key("feixue")
-        alias_plan = swapper.plan_alias(cat, src, dst)
-        file_plan = swapper.plan_swap(cat, dst, src)
-        assert alias_plan is not None and alias_plan.mode == "alias"
-        batch = swapper.BatchPlan(
-            package=alias_plan.package, plans=[alias_plan, file_plan])
-        applied, _log = swapper.apply_batch(
-            cat, batch, backup=True, write_mode="file")
-        assert len(applied) == 2, applied
-        ini_text = read_asset(
-            res, r"res\share\item\itemartstatic.ini").decode("gbk")
-        assert "FemaleModel=res\\obj\\char\\g_feixue\\g_feixue.xmod" in ini_text
-        target_model = read_asset(
-            res, r"res\obj\char\g_feixue\g_feixue.xmod")
-        assert target_model and target_model.startswith(b"XMOD-QINGYI")
-        assert not list(res.glob("*.lypack_*"))
-        assert not (res / transaction.JOURNAL_NAME).exists()
-        print("alias + file batch transaction OK")
-
-
-def test_alias_history_roundtrip() -> None:
-    """alias 记录必须能持久化并通过 history 读回。"""
-    with tempfile.TemporaryDirectory() as td:
-        cfg = Config(Path(td) / "config.json")
-        hist = SwapHistory(cfg)
-        src = catalog_mod.ArtItem(key="a", name="甲")
-        dst = catalog_mod.ArtItem(key="b", name="乙")
-        patches = [{"path": r"res\share\rule\card.ini",
-                    "section": "1", "key": "MaleModelData",
-                    "original": "Weapon,a", "applied": "Weapon,b",
-                    "original_line": "MaleModelData=Weapon,a",
-                    "applied_line": "MaleModelData=Weapon,b"}]
-        hist.add_batch(
-            td,
-            [(src, dst, 1, [], [], "", patches, "alias")],
-            packages=["share.package"])
-        rec = hist.current_records(td)[0]
-        assert rec.mode == "alias"
-        assert rec.model_patches == patches
-    print("alias history roundtrip OK")
-
-
 def test_transaction_recovery() -> None:
     """崩溃日志存在时，下次启动必须把旧包改名回来。"""
     with tempfile.TemporaryDirectory() as td:
@@ -2964,7 +2805,7 @@ def main() -> None:
     test_missing_model_items()
     test_day_limited_removed()
     test_wudao_catalog_hidden()
-    test_weapon_effect_alias()
+    test_weapon_model_mapping()
     test_accessories()
     test_card_effect_xml()
     test_style_effect_xml()
@@ -2979,12 +2820,6 @@ def main() -> None:
     test_identity_grouping()
     test_special_identity_category()
     test_iniedit_patch()
-    test_alias_compose()
-    test_card_clothing_alias_disabled()
-    test_alias_stale_catalog_rejected()
-    test_alias_swap_and_restore()
-    test_alias_file_batch_transaction()
-    test_alias_history_roundtrip()
     test_transaction_recovery()
     test_cache_cleanup()
     test_validate_res_dir()

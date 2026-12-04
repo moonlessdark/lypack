@@ -39,7 +39,6 @@ SoftWareReBuild/
    │  │  ├─ respaths.py         # res 包内路径索引、模型路径解析、文本解码
    │  │  ├─ catalog.py          # 装备 / 风物志数据提取与目录构建
    │  │  ├─ modelplan.py        # 单个模型部件的文件角色映射（xmod/dds/mtl）
-   │  │  ├─ aliasplan.py        # 模型指向（alias）规划与部件合成（旧记录恢复用）
    │  │  ├─ overlay.py          # 优先加载覆盖包 + packages.ini 管理
    │  │  ├─ iniedit.py          # ini 行级补丁（保留编码 / 换行）
    │  │  ├─ transaction.py      # 多资源包事务提交 / 崩溃恢复
@@ -143,21 +142,21 @@ python -m PyInstaller --noconfirm --clean LYPackTool.spec
 19. **多资源包写入必须走 `ly/core/transaction.py`**：先预检、生成
     `<包名>.lypack_new`，再统一改名提交；失败/取消自动回滚，崩溃后下次启动按
     `.lypack_txn.json` 恢复。不要退回“逐个包直接覆盖”的写法。
-20. **alias（模型指向）只改数据表，不复制模型文件**（旧记录兼容）；只允许同类型、同性别、
-    同部件结构。alias 与文件替换按单件物品互斥，已有记录必须先恢复。
-    模型字段来源记录在 `ArtItem.model_refs`，恢复只回滚 `model_patches` 里的
-    `section/key`，禁止整文件覆盖。风物志服装例外：实测只改客户端 `card.ini`
-    不影响游戏内外观，必须走文件替换，不得再新增服装 alias 记录。
-    alias 恢复/应用后必须重新加载装备数据；规划阶段用 `model_refs.raw`
-    对比当前表值，发现过期目录时拒绝操作，禁止按旧路径写模型文件。
-    xmod 内部引用的贴图必须按源文件名补进目标目录，不能改名成目标目录的
-    旧贴图名，否则新 xmod 找不到贴图会显示全白。
+20. **alias（模型指向）模式已于 2026-12-05 废弃并移除代码**。该模式只在开发阶段
+    存在、从未对外发布；实测只改 `itemartstatic.ini` / `card.ini` 的模型引用，
+    客户端不会应用，游戏内外观不变。现在：
+    - 已删除 `ly/core/aliasplan.py`，并移除 `MODE_ALIAS`、`model_patches`、
+      `ArtItem.model_refs` 及历史 alias 恢复分支；
+    - 新换装一律走文件替换（优先加载覆盖层），禁止再生成 alias 记录；
+    - `iniedit.py` 保留为通用 ini 行级工具，但不再服务于 alias 模式；
+    - xmod 内部引用的贴图仍必须按源文件名补进目标目录，不能改名成目标目录的
+      旧贴图名，否则新 xmod 找不到贴图会显示全白。
 21. **写盘前必须严格预检**：目标条目/来源条目缺失、磁盘空间不足时整批拒绝，
     不允许“跳过缺失项继续写”；写包前关闭资源包页已打开的同名包。
 
 ---
 
-## 5. 当前已完成状态（2026-12-04）
+## 5. 当前已完成状态（2026-12-05）
 
 - [x] PCK0 解包 / 打包 / 编辑 / 预览；`.BAK` / `配置.LYS` 工作流。
 - [x] 一键换装：读取 ini 数据、单件/批量替换、备份、还原、替换记录。
@@ -327,13 +326,13 @@ python -m PyInstaller --noconfirm --clean LYPackTool.spec
       应用/加载/恢复增加全屏加载遮罩，大包读取期间窗口保持响应。
       真实客户端硬链接副本实测：886→136 生成约 2.1MB / 10 个文件的覆盖包，
       原始 obj_char_g.package 未变；撤销后 packages.ini 字节级还原。
-- [x] alias 模型指向快速模式（2026-12-03，旧版保留，用于恢复历史记录）：身份装 / 风物志武器 / 坐骑 /
-      饰品在满足同类型、同性别、同部件结构时，只改 `share.package` 的
-      `itemartstatic.ini` / `card.ini` 模型引用。alias 记录保存原始行与恢复行，
-      “恢复这一项”只回滚对应 `section/key`，不覆盖整个 ini。
-      目标需要同步动作特效 / 整套武技时自动回退文件替换。
-      风物志服装不适用：实测只改 `card.ini` 后游戏内不变，统一走文件替换，
-      仍按 `Cloth/Pants/Shoes/Hat` 逐部件处理，目标缺部件保留当前。
+- [x] alias 模型指向快速模式（2026-12-03 实现，**2026-12-05 废弃并移除**）：
+      实测只改 `share.package` 的 `itemartstatic.ini` / `card.ini` 模型引用，
+      客户端不会应用，游戏内外观不变；该模式未对外发布，只停留在开发阶段。
+      已删除 `aliasplan.py`，并移除 `MODE_ALIAS`、`model_patches`、
+      `ArtItem.model_refs` 与历史 alias 恢复分支。新换装统一走文件替换
+      （优先加载覆盖层），不再保留 alias 兼容代码。
+      风物志服装仍按 `Cloth/Pants/Shoes/Hat` 逐部件处理，目标缺部件保留当前。
 - [x] 写入事务（2026-12-03）：`ly/core/transaction.py` 先预检、生成临时包，
       再统一改名提交；失败/取消自动回滚，崩溃后按 `.lypack_txn.json` 恢复。
       写盘前检查磁盘空间；配置、PckData 提取改为原子替换。

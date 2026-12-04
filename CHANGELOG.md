@@ -30,7 +30,11 @@
 ### 修复
 
 - ly/core/swapper.py 的 validate_pair() 允许普通身份装与特殊身份装互转；新增小体型键名判断，体型不一致时拒绝替换。
-- ly/core/cache.py 目录缓存 schema 升到 21，旧缓存自动失效。
+- ly/core/cache.py 目录缓存 schema 升到 22，旧缓存自动失效。
+
+### 移除
+
+- 删除 ly/core/aliasplan.py，并移除 swapper.py 的 MODE_ALIAS、model_patches 规划/写入/冲突检查，history.py / recover.py / swap_tab.py 的 alias 记录与恢复分支，以及 ArtItem.model_refs。
 
 ## [2.1.1] - 2026-12-04
 

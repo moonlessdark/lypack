@@ -124,6 +124,10 @@ PENDING: tuple[PendingChange, ...] = (
                 "特殊身份装与普通身份装现在可以互相替换；小体型身份装"
                 "不会再被当成成人身份装放行，避免骨骼比例错位。",
             )),
+            ("移除", (
+                "移除未对外发布的 alias 模型指向模式；实测该模式修改客户端"
+                "数据表后游戏内不生效。新换装统一走文件替换。",
+            )),
         ),
         sections=(
             ("新增", (
@@ -138,7 +142,12 @@ PENDING: tuple[PendingChange, ...] = (
             ("修复", (
                 "ly/core/swapper.py 的 validate_pair() 允许普通身份装与"
                 "特殊身份装互转；新增小体型键名判断，体型不一致时拒绝替换。",
-                "ly/core/cache.py 目录缓存 schema 升到 21，旧缓存自动失效。",
+                "ly/core/cache.py 目录缓存 schema 升到 22，旧缓存自动失效。",
+            )),
+            ("移除", (
+                "删除 ly/core/aliasplan.py，并移除 swapper.py 的 MODE_ALIAS、"
+                "model_patches 规划/写入/冲突检查，history.py / recover.py / "
+                "swap_tab.py 的 alias 记录与恢复分支，以及 ArtItem.model_refs。",
             )),
         ),
     ),

@@ -86,9 +86,7 @@ class SwapRecord:
     effect_patches: list[dict] = field(default_factory=list)
     # 本条记录使用的特效模式（card / persistent / style），供重新应用时做默认值。
     effect_mode: str = ""
-    # 模型指向（alias）记录的 ini 行补丁：path/section/key/original/applied。
-    model_patches: list[dict] = field(default_factory=list)
-    # overlay：写优先加载覆盖包；file：旧版整包替换；alias：只改数据表模型指向。
+    # overlay：写优先加载覆盖包；file：旧版整包替换。
     mode: str = ""
 
     @property
@@ -158,7 +156,6 @@ class SwapRecord:
             "packages": list(self.packages),
             "effect_patches": self.effect_patches,
             "effect_mode": self.effect_mode,
-            "model_patches": self.model_patches,
             "mode": self.mode,
         }
 
@@ -181,24 +178,6 @@ class SwapRecord:
                 "originals": {str(k): str(v) for k, v in originals.items()},
                 "original_sha1": str(patch.get("original_sha1", "")),
             })
-        model_patches = []
-        for patch in raw.get("model_patches") or []:
-            if not isinstance(patch, dict):
-                continue
-            path = str(patch.get("path", ""))
-            section = str(patch.get("section", ""))
-            key = str(patch.get("key", ""))
-            if not path or not section or not key:
-                continue
-            model_patches.append({
-                "path": path,
-                "section": section,
-                "key": key,
-                "original": str(patch.get("original", "")),
-                "applied": str(patch.get("applied", "")),
-                "original_line": str(patch.get("original_line", "")),
-                "applied_line": str(patch.get("applied_line", "")),
-            })
         return cls(
             source_key=str(raw.get("source_key", "")),
             source_label=str(raw.get("source_label", "")),
@@ -218,7 +197,6 @@ class SwapRecord:
             packages=[str(name) for name in (raw.get("packages") or [])],
             effect_patches=effect_patches,
             effect_mode=str(raw.get("effect_mode", "")),
-            model_patches=model_patches,
             mode=str(raw.get("mode", "") or ""),
         )
 
@@ -288,7 +266,6 @@ class SwapHistory:
         packages: list[str] | None = None,
         effect_patches: list[dict] | None = None,
         effect_mode: str = "",
-        model_patches: list[dict] | None = None,
         mode: str = "",
         gender: str = "",
     ) -> SwapRecord:
@@ -296,7 +273,7 @@ class SwapHistory:
         return self.add_batch(
             res_dir,
             [(source, target, replaced, replacements, effect_patches,
-              effect_mode, model_patches, mode)],
+              effect_mode, mode)],
             backup=backup,
             packages=packages,
             gender=gender,
@@ -317,9 +294,8 @@ class SwapHistory:
 
         ``entries`` 每项为 ``(source, target, replaced, replacements)``，
         可额外带第 5 项 ``effect_patches``（整套外观武技的回滚数据）、
-        第 6 项 ``effect_mode``、第 7 项 ``model_patches``（alias 行补丁）、
-        第 8 项 ``mode``。一次保存写盘，界面上可以按批次归组，
-        回退该备份时会整批丢弃。
+        第 6 项 ``effect_mode``、第 7 项 ``mode``。一次保存写盘，
+        界面上可以按批次归组，回退该备份时会整批丢弃。
         """
         if not entries:
             return []
@@ -331,8 +307,7 @@ class SwapHistory:
             source, target, replaced, replacements = entry[:4]
             effect_patches = entry[4] if len(entry) > 4 else None
             effect_mode = entry[5] if len(entry) > 5 else ""
-            model_patches = entry[6] if len(entry) > 6 else None
-            mode = str(entry[7] if len(entry) > 7 else "")
+            mode = str(entry[6] if len(entry) > 6 else "")
             own_packages = (entry_packages[order]
                             if entry_packages and order < len(entry_packages)
                             else packages)
@@ -354,7 +329,6 @@ class SwapHistory:
                 packages=list(own_packages or []),
                 effect_patches=list(effect_patches or []),
                 effect_mode=str(effect_mode or ""),
-                model_patches=list(model_patches or []),
                 mode=mode,
             ))
         key = normalize_dir(res_dir)
