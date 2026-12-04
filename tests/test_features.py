@@ -1461,6 +1461,51 @@ def test_day_limited_removed() -> None:
         print("day limited resources OK")
 
 
+def test_wudao_catalog_hidden() -> None:
+    """武道风物志 / 万影镜天多为旧资源复用，不能进入换装目录。"""
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        shutil.copytree(DEMO_RES, res)
+        pkg_path = res / "ini.package"
+        with PckPackage.open(pkg_path) as pkg:
+            entries = [(e.name, pkg.read_entry(e)) for e in pkg.entries]
+        card_name = r"res\share\rule\card.ini"
+        text = next(decode_text(data) for name, data in entries
+                    if name == card_name)
+        text += (
+            "\r\n[WudaoCloth]\r\n"
+            "Name=万影境天-武道风物志\r\n"
+            "MaleModelData=Cloth,obj\\char\\g_qingyi\\g_qingyi\r\n"
+            "FemaleModelData=Cloth,obj\\char\\g_qingyi\\g_qingyi\r\n"
+            "MainType=2\r\nSubType=1\r\nIsWuDao=1\r\n"
+            "\r\n[WudaoNamed]\r\n"
+            "Name=万影镜天（名称兜底）\r\n"
+            "MaleModelData=Cloth,obj\\char\\g_qingyi\\g_qingyi\r\n"
+            "FemaleModelData=Cloth,obj\\char\\g_qingyi\\g_qingyi\r\n"
+            "MainType=2\r\nSubType=1\r\n"
+            "\r\n[NormalCloth]\r\n"
+            "Name=普通风物志\r\n"
+            "MaleModelData=Cloth,obj\\char\\g_feixue\\g_feixue\r\n"
+            "FemaleModelData=Cloth,obj\\char\\g_feixue\\g_feixue\r\n"
+            "MainType=2\r\nSubType=1\r\n"
+        )
+        write_package(pkg_path, [
+            WriteEntry(name, text.encode("gbk") if name == card_name else data)
+            for name, data in entries
+        ])
+        clear_asset_index(res)
+        cat = catalog_mod.load_catalog(res)
+        labels = [it.label for it in cat.items]
+        assert "万影境天-武道风物志" not in labels, labels
+        assert not any("武道" in it.name or "万影镜天" in it.name
+                       for it in cat.items), labels
+        assert "普通风物志" in labels, labels
+        assert any("武道风物志" in w and "万影镜天" in w
+                   for w in cat.warnings), cat.warnings
+        clear_asset_index(res)
+        print("wudao catalog hidden OK")
+
+
 def test_weapon_effect_alias() -> None:
     """card.ini 只给逻辑名时，按 playerweapon 的 Model= 映射到真实模型。"""
     with tempfile.TemporaryDirectory() as td:
@@ -2651,6 +2696,7 @@ def main() -> None:
     test_card_icon()
     test_missing_model_items()
     test_day_limited_removed()
+    test_wudao_catalog_hidden()
     test_weapon_effect_alias()
     test_accessories()
     test_card_effect_xml()

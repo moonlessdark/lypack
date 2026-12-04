@@ -1583,6 +1583,29 @@ def _drop_day_limited(items: list[ArtItem]) -> tuple[list[ArtItem], int]:
     return kept, len(items) - len(kept)
 
 
+# 武道风物志 / 万影镜天：实测基本是旧风物志或身份装的整套复用、拆件或改色版，
+# 放进换装列表会让人误以为有独立外观。名称标记用于兜底没有 IsWuDao 字段的旧数据。
+_WUDAO_NAME_MARKERS = ("武道风物志", "万影镜天", "万影境天", "【武道")
+
+
+def _is_hidden_wudao(item: ArtItem) -> bool:
+    """是否是应从换装目录中屏蔽的武道风物志 / 万影镜天服装。"""
+    if item.category != CATEGORY_CLOTHING:
+        return False
+    extra = item.extra or {}
+    if str(extra.get("IsWuDao", "")).strip() == "1":
+        return True
+    if str(extra.get("WuDaoDesc", "")).strip():
+        return True
+    return any(marker in item.name for marker in _WUDAO_NAME_MARKERS)
+
+
+def _drop_wudao_items(items: list[ArtItem]) -> tuple[list[ArtItem], int]:
+    """屏蔽武道风物志 / 万影镜天服装，返回 (保留条目, 屏蔽数量)。"""
+    kept = [it for it in items if not _is_hidden_wudao(it)]
+    return kept, len(items) - len(kept)
+
+
 def _catalog_signature(data_dir: Path) -> tuple:
     rows = []
     for name in _CATALOG_FILES:
@@ -1720,6 +1743,7 @@ def load_catalog(
         res_dir, card, art, strings,
         action_effects=parse_card_effect_models(
             decode_text(read_asset(res_dir, ACTION_EFFECT_PATH) or b"")))
+    card_items, hidden_wudao = _drop_wudao_items(card_items)
     ride_items, unresolved_ride = _build_ride_items(
         res_dir, new_ride, show_ride, art, strings)
     # 演示数据 / 旧配置里 card.ini 可能与 equipment.ini 指向同一个 QName 和模型；
@@ -1748,6 +1772,10 @@ def load_catalog(
         warnings.append(
             f"已移除 {hidden_day_limited} 件带天数限制的限时资源"
             "（如“墨子剑鞘（1天）”）。")
+    if hidden_wudao:
+        warnings.append(
+            f"已屏蔽 {hidden_wudao} 件武道风物志 / 万影镜天服装"
+            "（多为旧风物志、身份装的复制件，避免换装列表误选）。")
     unresolved_total = unresolved_eq + unresolved_card + unresolved_ride
     if unresolved_total:
         warnings.append(
