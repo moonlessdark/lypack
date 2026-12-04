@@ -17,4 +17,5 @@ if not getattr(sys, "frozen", False):
 from ly.ui.app import main  # noqa: E402
 
 if __name__ == "__main__":
+
     main()
