@@ -847,11 +847,22 @@ def _apply_batch_overlay(
 
     for index, plan in enumerate(batch.plans):
         add_keys = {norm_rel(dst) for _pkg, dst, _src, _data in plan.additions}
+        # 动作配置按 ini 行 / XML 块回滚，允许和其他外观记录共享同一个
+        # skill_action_list.ini / actioneffect.xml。payload 是在 read_asset()
+        # 读到的当前覆盖层内容上生成的，覆盖时只会改到本次命中的行。
+        mergeable = {
+            norm_rel(str(patch.get("path", "")))
+            for patch in plan.effect_patches
+            if isinstance(patch, dict) and patch.get("path")
+            and isinstance(patch.get("originals"), dict)
+            and patch.get("originals")
+        }
         for dst_name, src_name in plan.replacements:
             key = norm_rel(dst_name)
             if key in add_keys:
                 continue
-            if key in existing_keys:
+            inherited = key in existing_keys
+            if inherited and key not in mergeable:
                 raise SwapError(
                     f"「{plan.original.label if plan.original else '?'}」"
                     f"的目标文件已在覆盖层中：{dst_name}\n"
@@ -862,6 +873,11 @@ def _apply_batch_overlay(
                     f"的目标条目不存在：{dst_name}")
             payload = plan.payloads.get(key)
             if payload is None:
+                if inherited:
+                    raise SwapError(
+                        f"「{plan.original.label if plan.original else '?'}」"
+                        f"的动作配置已在覆盖层中，但本次没有可合并的新内容："
+                        f"{dst_name}")
                 payload = source_bytes(src_name)
             if payload is None:
                 raise SwapError(f"来源条目不存在：{src_name}")

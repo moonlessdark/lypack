@@ -17,7 +17,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
@@ -577,6 +576,30 @@ def _restore_overlay_record_in_res(
             continue
         keep.update(_norm(name) for name in entry_names(other))
 
+    # 其他记录在同一文件里改到的行：不同行可以合并恢复，同一行会互相覆盖。
+    other_lines: dict[str, set[str]] = {}
+    for other in keep_records or []:
+        if other is record or not record_is_overlay(res_dir, other):
+            continue
+        for item in getattr(other, "effect_patches", []) or []:
+            if not isinstance(item, dict):
+                continue
+            originals = item.get("originals")
+            if not isinstance(originals, dict) or not originals:
+                continue
+            key = _norm(str(item.get("path", "")))
+            other_lines.setdefault(key, set()).update(
+                str(line) for line in originals)
+    for key, patch in patches.items():
+        own = {str(line) for line in (patch.get("originals") or {})}
+        overlap = own & other_lines.get(key, set())
+        if overlap:
+            shown = "、".join(sorted(overlap)[:3])
+            raise RecoverError(
+                "这条记录改到的行仍被其他换装记录占用，单独恢复会破坏它们的外观；"
+                "请先恢复占用这些行的记录。\n"
+                f"冲突行：{shown}")
+
     merged = dict(current)
     restored: list[str] = []
     changed_any = False
@@ -584,32 +607,27 @@ def _restore_overlay_record_in_res(
         name, data = current[key]
         patch = patches.get(key)
         if patch is not None:
+            if key not in keep:
+                # 最后一个占用该文件的记录：直接移除条目即可回到原始资源。
+                merged.pop(key, None)
+                restored.append(name)
+                changed_any = True
+                continue
             try:
                 text, changed = effectplan.revert_style_patch(
                     decode_text(data), patch)
             except Exception:  # noqa: BLE001 - 解析失败时退回整条目删除
                 text, changed = "", False
-            if changed:
-                new_data = encode_text_like(data, text)
-                base_hash = str(patch.get("original_sha1") or "")
-                fully_reverted = (base_hash
-                                  and hashlib.sha1(new_data).hexdigest()
-                                  == base_hash)
-                if fully_reverted:
-                    if key not in keep:
-                        merged.pop(key, None)
-                    # 其他记录也占用这个文件时保留覆盖层现状：内容已经回到
-                    # 原始基线，直接写回会把对方同样的修改一起删掉。
-                else:
-                    merged[key] = (name, new_data)
+            if not changed:
+                # 本次改到的行已经回滚过，文件里只剩其他记录的修改。
                 restored.append(name)
                 changed_any = True
                 continue
-            # 已经回滚过：没有别的记录占用时直接移除覆盖条目。
-            if key not in keep:
-                merged.pop(key, None)
-                restored.append(name)
-                changed_any = True
+            # 文件仍被其他记录占用：只写回本次回滚后的内容，保留对方改到的
+            # 其它行；不能整条移除，也不能把本次未回滚的旧值留在覆盖层里。
+            merged[key] = (name, encode_text_like(data, text))
+            restored.append(name)
+            changed_any = True
             continue
         if key not in keep:
             merged.pop(key, None)

@@ -5,7 +5,13 @@
 
 ## [未发布]
 
-暂无暂存改动。
+**2026-12-04**
+
+### 修复
+
+- ly/core/swapper.py 的覆盖层写入允许 effect_patches 涉及的 skill_action_list.ini / skill_replace_action.ini / actioneffect.xml 与已存在条目合并，不再因为上一个外观记录占用了动作表而拒绝写入。
+- ly/core/recover.py 恢复共享动作表时按记录里的行 / 块逐条回滚，文件仍被其他记录使用时写回部分恢复后的内容，而不是保留未回滚的旧值；同一行被多条记录占用时直接拒绝，避免互相覆盖。
+- ly/ui/swap_tab.py 应用前检查本次动作行是否已被其他记录占用，冲突时提示先恢复旧记录。
 
 ## [2.1.1] - 2026-12-04
 

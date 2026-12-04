@@ -298,6 +298,96 @@ def test_overlay_restore_keeps_other_records() -> None:
         print("overlay keep-other OK:", len(remaining), "files")
 
 
+def test_overlay_style_lines_merge() -> None:
+    """不同外观记录改同一动作表的不同行时，应能叠加写入并逐条恢复。"""
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        path = appearance.SKILL_ACTION_LIST_PATH
+        original = (
+            "[action_list]\n"
+            "CS_a=skill_actionshow,CS_a\n"
+            "CS_b=skill_actionshow,CS_b\n"
+        ).encode("ascii")
+        write_package(res / "share.package", [WriteEntry(path, original)])
+        _write_overlay_demo_ini(res)
+        clear_asset_index(res)
+        cat = catalog_mod.Catalog(res_dir=res, items=[], data_dir=res)
+
+        def make_plan(style: str, payload: bytes, patch: dict) -> swapper.SwapPlan:
+            return swapper.SwapPlan(
+                package=res / "share.package",
+                replacements=[(path, f"style:{style}")],
+                payloads={swapper.norm_rel(path): payload},
+                effect_patches=[patch],
+                effect_mode=swapper.style_mode(style))
+
+        def apply(plan: swapper.SwapPlan) -> None:
+            batch = swapper.BatchPlan(package=plan.package, plans=[plan])
+            applied, log = swapper.apply_batch(cat, batch)
+            assert len(applied) == 1, log
+
+        line_a = "CS_a=skill_actionshow,CS_a"
+        patch_a = {"path": path, "style": "1",
+                   "originals": {"action_list|cs_a": line_a}}
+        payload_a = original.replace(
+            line_a.encode(), b"CS_a=skill_actionshow,fwz_CS_a")
+        apply(make_plan("1", payload_a, patch_a))
+
+        # 第二条记录基于当前覆盖层内容生成：只能改 CS_b，不能丢 CS_a。
+        current = read_asset(res, path)
+        line_b = "CS_b=skill_actionshow,CS_b"
+        assert line_b.encode() in current
+        patch_b = {"path": path, "style": "2",
+                   "originals": {"action_list|cs_b": line_b}}
+        payload_b = current.replace(
+            line_b.encode(), b"CS_b=skill_actionshow,fwz_CS_b")
+        apply(make_plan("2", payload_b, patch_b))
+
+        merged = read_asset(res, path)
+        assert b"CS_a=skill_actionshow,fwz_CS_a" in merged
+        assert b"CS_b=skill_actionshow,fwz_CS_b" in merged
+
+        rec_a = SwapRecord(
+            source_key="a", source_label="甲",
+            replacements=[(path, "style:1")],
+            effect_patches=[patch_a], mode=overlay.MODE)
+        rec_b = SwapRecord(
+            source_key="b", source_label="乙",
+            replacements=[(path, "style:2")],
+            effect_patches=[patch_b], mode=overlay.MODE)
+
+        # 两条记录都改到 action_list|cs_a 时必须拒绝，避免互相覆盖。
+        rec_overlap = SwapRecord(
+            source_key="c", source_label="丙",
+            replacements=[(path, "style:3")],
+            effect_patches=[{"path": path, "style": "3",
+                             "originals": {"action_list|cs_a": line_a}}],
+            mode=overlay.MODE)
+        try:
+            recover.restore_record_in_res(
+                res, rec_overlap, keep_records=[rec_a, rec_b])
+        except recover.RecoverError as exc:
+            assert "仍被其他换装记录占用" in str(exc), exc
+        else:
+            raise AssertionError("同一动作行被多条记录占用时应拒绝恢复")
+
+        # 恢复甲：只回滚 CS_a，乙的 CS_b 保持外观动作。
+        result = recover.restore_record_in_res(
+            res, rec_a, keep_records=[rec_b])
+        assert result.restored
+        text = read_asset(res, path).decode("ascii")
+        assert "CS_a=skill_actionshow,CS_a" in text
+        assert "CS_b=skill_actionshow,fwz_CS_b" in text
+
+        # 恢复乙：最后一个占用者，直接删除覆盖条目回到原始资源。
+        result = recover.restore_record_in_res(res, rec_b, keep_records=[])
+        assert result.restored
+        assert not overlay.overlay_path(res).exists()
+        assert read_asset(res, path) == original
+        print("overlay style line merge/restore OK")
+
+
 def test_model_role_mapping() -> None:
     """真实客户端的 _d/_n/_s 与旧版 base/s/_h 命名要能按角色互相对上。"""
     with tempfile.TemporaryDirectory() as td:
@@ -2721,6 +2811,7 @@ def main() -> None:
     test_batch_swap()
     test_overlay_swap_and_restore()
     test_overlay_restore_keeps_other_records()
+    test_overlay_style_lines_merge()
     test_model_role_mapping()
     test_cross_named_textures()
     test_identity_all_parts()

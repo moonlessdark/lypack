@@ -864,6 +864,47 @@ class SwapTab(tk.Frame):
                 continue
             swapper.merge_style_patches(plan, record.effect_patches)
 
+    def _warn_style_line_conflicts(self, catalog, batch) -> bool:
+        """检查本次动作配置是否改到了其他记录已经改过的同一行。
+
+        不同外观武技可以共享 ``skill_action_list.ini``，但同一行只能由一条
+        记录负责；否则恢复其中一条时会把另一条的外观一起改掉。返回 ``True``
+        表示已经提示用户并应停止本次应用。
+        """
+        records = self.history.current_records(catalog.res_dir)
+        if not records:
+            return False
+        conflicts: list[str] = []
+        for plan in batch.plans:
+            if not plan.effect_patches or plan.original is None:
+                continue
+            probe = SwapRecord(
+                source_key=plan.original.key,
+                source_label=plan.original.label,
+                target_key=plan.target.key if plan.target else "",
+                target_label=plan.target.label if plan.target else "",
+                replacements=list(plan.replacements),
+                effect_patches=plan.effect_patches,
+                model_patches=list(plan.model_patches))
+            for other, names in recover.find_conflicts(probe, records):
+                shown = "、".join(names[:3])
+                if len(names) > 3:
+                    shown += " 等"
+                target = plan.target.label if plan.target else "?"
+                conflicts.append(
+                    f"  · {plan.original.label} → {target}："
+                    f"{other.source_label or other.source_key} 已修改 {shown}")
+        if not conflicts:
+            return False
+        messagebox.showwarning(
+            "动作配置被其他记录占用",
+            "以下动作行已经被其他换装记录修改，叠加应用会破坏它们的外观：\n"
+            + "\n".join(conflicts[:6])
+            + ("\n  · …" if len(conflicts) > 6 else "")
+            + "\n\n请先在“替换记录”里恢复这些记录，再应用本次修改。",
+            parent=self)
+        return True
+
     def _update_gender_visibility(self) -> None:
         """性别是服装专属条件：其他类型直接隐藏，避免误以为武器/坐骑也分性别。"""
         if self.type_var.get() == CATEGORY_CLOTHING:
@@ -2142,6 +2183,8 @@ class SwapTab(tk.Frame):
             messagebox.showerror(
                 "无法重新应用", "\n\n".join(batch.conflicts[:6]), parent=self)
             return
+        if self._warn_style_line_conflicts(self.catalog, batch):
+            return
         if not batch.plans:
             messagebox.showinfo("提示", "没有可重新应用的记录。", parent=self)
             return
@@ -2542,6 +2585,8 @@ class SwapTab(tk.Frame):
         if batch.conflicts:
             messagebox.showerror("无法同时修改", "\n\n".join(batch.conflicts),
                                  parent=self)
+            return
+        if self._warn_style_line_conflicts(catalog, batch):
             return
         if not batch.plans:
             messagebox.showinfo("提示", "没有可执行的修改。", parent=self)
