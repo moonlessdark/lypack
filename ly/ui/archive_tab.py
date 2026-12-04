@@ -89,6 +89,8 @@ class ArchiveTab(tk.Frame):
         self._sort = ("name", False)
         self._task: BackgroundTask | None = None
         self._add_seq = 0
+        self._restore_keys: list[str] = []
+        self._selection_dropped = False
         self._build()
 
     # ------------------------------------------------------------------ UI
@@ -418,6 +420,17 @@ class ArchiveTab(tk.Frame):
             self._render_after = None
         self._by_key = {r.key: r for r in self.rows}
         rows = self._filtered
+        # 过滤 / 排序会删除并重建整个 Treeview，先记住原选中项：仍在结果里的
+        # 稍后恢复选中，全部被筛掉时同步清空预览，避免预览停留在不可见条目上。
+        selected = list(self.tree.selection())
+        if not selected and self._preview_row is not None:
+            selected = [self._preview_row.key]
+        visible = {r.key for r in rows}
+        keep = [k for k in selected if k in visible]
+        self._restore_keys = keep
+        self._selection_dropped = len(keep) != len(selected)
+        if selected and not keep:
+            self._reset_preview()
         # 大列表先隐藏 Treeview 再填充：逐行插入时 Tk 不再逐块重绘，
         # 60k 行可从“几秒卡顿”降到约 0.4 秒，期间用提示文字占位。
         if len(rows) >= RENDER_HIDE_THRESHOLD:
@@ -464,6 +477,21 @@ class ArchiveTab(tk.Frame):
 
     def _finish_render(self) -> None:
         self._show_tree()
+        keep = self._restore_keys
+        self._restore_keys = []
+        dropped = self._selection_dropped
+        self._selection_dropped = False
+        if keep:
+            self.tree.selection_set(keep)
+            self.tree.focus(keep[0])
+            self.tree.see(keep[0])
+            # 大列表分批插入期间，删除旧行可能已经触发过空选择事件把预览清空；
+            # 这里按恢复后的选中项补一次预览（缓存命中时几乎无开销）。
+            preview_key = (self._preview_row.key
+                           if self._preview_row is not None else None)
+            if dropped or preview_key != keep[0]:
+                self._on_select()
+        self._update_buttons()
 
     # --------------------------------------------------------------- 选择
     def _selected_rows(self) -> list[Row]:
@@ -472,13 +500,17 @@ class ArchiveTab(tk.Frame):
             by_key = self._by_key = {r.key: r for r in self.rows}
         return [by_key[k] for k in self.tree.selection() if k in by_key]
 
+    def _reset_preview(self) -> None:
+        self._active_preview_key = None
+        self._preview_row = None
+        self._preview_info = []
+        self.preview.clear("选择一个文件查看预览")
+
     def _on_select(self, _event=None) -> None:
         self._update_buttons()
         rows = self._selected_rows()
         if not rows:
-            self._active_preview_key = None
-            self._preview_row = None
-            self.preview.clear("选择一个文件查看预览")
+            self._reset_preview()
             return
         row = rows[0]
         info = [

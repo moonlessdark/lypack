@@ -36,13 +36,14 @@ from ..core.swapper import OBJ_PACKAGE, ArtItem, Catalog
 from ..core.worker import BackgroundTask
 from .theme import Theme
 from .widgets import (
+    AdaptiveColumns,
     AsyncPreview,
     Card,
     LoadingOverlay,
     RoundButton,
     StatusBar,
+    TableColumn,
     ToolTip,
-    fit_column_width,
     fit_photo,
     preview_from_bytes,
 )
@@ -191,22 +192,15 @@ class EquipPicker(tk.Frame):
         if state == self.filter_state:
             return
         self.filter_state = state
+        # 刷新列表时由 _refresh_list 统一恢复 / 清空当前选中项。
         self._refresh_list()
-        if self.current is not None and self.current not in self.items:
-            self.current = None
-            self.thumb.delete("all")
-            self._photo = None
-            for key in ("名称", "图标", "模型", "美术编号", "特效", "外观武技", "类型", "状态"):
-                self._set_detail_value(key, "-")
 
     def set_gender(self, gender: str | None) -> None:
         """切换男女模型视图；只影响列表筛选，不改动已加载的目录。"""
         if self.gender == gender:
             return
         self.gender = gender
-        self.current = None
-        self._thumb_cache.clear()
-        self._thumb_key = None
+        # 当前装备如果仍然符合新条件，继续保留选中；否则由 _refresh_list 清空。
         self._refresh_list()
 
     def set_catalog(self, catalog: Catalog) -> None:
@@ -237,9 +231,12 @@ class EquipPicker(tk.Frame):
             except tk.TclError:
                 pass
             self._list_after = None
+        current = self.current
         self.listbox.delete(0, "end")
         self.items = []
         if not self.catalog:
+            if current is not None:
+                self._clear_current()
             return
         labels: list[str] = []
         replaced_rows: list[int] = []
@@ -280,6 +277,41 @@ class EquipPicker(tk.Frame):
         for index in replaced_rows:
             self.listbox.itemconfig(index,
                                     foreground=self.theme.colors["accent"])
+        # 搜索词 / 类型筛选变化后，原来选中的装备如果还在结果里就恢复选中，
+        # 保持右侧预览不变；已经不在结果里则取消选中并清空预览信息。
+        self._restore_current(current)
+
+    def _restore_current(self, previous: ArtItem | None) -> None:
+        if previous is None:
+            return
+        index = None
+        match = None
+        for i, it in enumerate(self.items):
+            if it is previous or it.key == previous.key:
+                index, match = i, it
+                break
+        if index is None or match is None:
+            self._clear_current()
+            return
+        if match is not previous:
+            # 目录重新加载后对象可能变化，按 key 命中时同步刷新右侧详情。
+            self.current = match
+            self._set_detail(match)
+            self._show_thumb(match)
+        self.listbox.selection_clear(0, "end")
+        self.listbox.selection_set(index)
+        self.listbox.see(index)
+
+    def _clear_current(self) -> None:
+        """取消当前选择，并清空右侧预览缩略图与详情。"""
+        self.current = None
+        self._thumb_key = None
+        self._photo = None
+        self.thumb.delete("all")
+        self.listbox.selection_clear(0, "end")
+        for key in ("名称", "图标", "模型", "美术编号", "特效", "外观武技", "类型", "状态"):
+            self._set_detail_value(key, "-")
+        self.detail["状态"].configure(fg=self.theme.colors["muted"])
 
     def _set_detail_value(self, key: str, text: str, limit: int = 22) -> None:
         full = text or "-"
@@ -1146,15 +1178,12 @@ class SwapTab(tk.Frame):
         columns = ("source", "target", "type")
         self.pending_tree = ttk.Treeview(table, columns=columns, show="headings",
                                          height=4, selectmode="extended")
-        for col, text, width_, stretch in (
-            ("source", "当前装备（将被改写）", 300, False),
-            ("target", "改为外观", 300, False),
-            ("type", "类型", 150, False),
-        ):
-            self.pending_tree.heading(col, text=text, anchor="center")
-            self.pending_tree.column(
-                col, width=fit_column_width(self.theme, width_, text),
-                anchor="center", stretch=stretch)
+        self.pending_table = AdaptiveColumns(self.pending_tree, self.theme, (
+            TableColumn("source", "当前装备（将被改写）", 300,
+                        adaptive=True, weight=3),
+            TableColumn("target", "改为外观", 300, adaptive=True, weight=3),
+            TableColumn("type", "类型", 150, adaptive=True, weight=2),
+        ))
         sb = ttk.Scrollbar(table, orient="vertical",
                            command=self.pending_tree.yview)
         self.pending_tree.configure(yscrollcommand=sb.set)
@@ -1207,23 +1236,22 @@ class SwapTab(tk.Frame):
 
         table = tk.Frame(self.history_body, bg=c["surface"])
         table.pack(fill="both", expand=True, padx=px(16), pady=(0, px(6)))
-        columns = ("source", "target", "type", "status", "replaced", "batch", "time")
+        columns = ("source", "target", "type", "status", "replaced",
+                   "style", "time")
         self.history_tree = ttk.Treeview(table, columns=columns,
                                          show="headings", height=4,
                                          selectmode="browse")
-        for col, text, width_, stretch in (
-            ("source", "当前装备（原始外观）", 280, False),
-            ("target", "已替换为", 280, False),
-            ("type", "类型", 140, False),
-            ("status", "状态", 95, False),
-            ("replaced", "资源数", 60, False),
-            ("batch", "批次", 70, False),
-            ("time", "修改时间", 145, False),
-        ):
-            self.history_tree.heading(col, text=text, anchor="center")
-            self.history_tree.column(
-                col, width=fit_column_width(self.theme, width_, text),
-                anchor="center", stretch=stretch)
+        self.history_table = AdaptiveColumns(self.history_tree, self.theme, (
+            TableColumn("source", "当前装备（原始外观）", 280,
+                        adaptive=True, weight=3),
+            TableColumn("target", "已替换为", 280, adaptive=True, weight=3),
+            TableColumn("type", "类型", 140, adaptive=True, weight=2),
+            TableColumn("status", "状态", 95),
+            TableColumn("replaced", "资源数", 60),
+            TableColumn("style", "武技外观", 80),
+            TableColumn("time", "修改时间", 145,
+                        sample="2026-12-04 23:59:59"),
+        ))
         sb = ttk.Scrollbar(table, orient="vertical",
                            command=self.history_tree.yview)
         self.history_tree.configure(yscrollcommand=sb.set)
@@ -1243,9 +1271,11 @@ class SwapTab(tk.Frame):
         RoundButton(footer, self.theme, "关闭",
                     command=self._collapse_history).pack(side="right",
                                                          padx=(gap, 0))
-        RoundButton(footer, self.theme, "重新应用待处理", variant="primary",
-                    command=self._reapply_pending).pack(side="right",
-                                                        padx=(gap, 0))
+        self.reapply_button = RoundButton(
+            footer, self.theme, "重新应用待处理", variant="primary",
+            command=self._reapply_pending)
+        self.reapply_button.configure(state="disabled")
+        self.reapply_button.pack(side="right", padx=(gap, 0))
         RoundButton(footer, self.theme, "恢复这一项",
                     command=self._restore_history_record).pack(side="right",
                                                                padx=(gap, 0))
@@ -1255,9 +1285,9 @@ class SwapTab(tk.Frame):
 
     def _refresh_pending(self) -> None:
         """刷新清单表格、按钮文字与摘要（不改变抽屉开合状态）。"""
-        self.pending_tree.delete(*self.pending_tree.get_children())
+        self.pending_table.clear()
         for index, (src, dst) in enumerate(self.pending):
-            self.pending_tree.insert("", "end", iid=str(index), values=(
+            self.pending_table.insert("", "end", iid=str(index), values=(
                 src.label or src.key,
                 dst.label or dst.key,
                 src.type_label or "-",
@@ -1627,6 +1657,7 @@ class SwapTab(tk.Frame):
         pending = self.history.pending_records(res) if res else []
 
         self._sync_history_button(len(records) + len(pending))
+        self._sync_reapply_button(bool(pending))
         self._sync_badges(records)
         if self._history_expanded:
             self._refresh_history_drawer(records + pending)
@@ -1635,23 +1666,25 @@ class SwapTab(tk.Frame):
             self, records: list[SwapRecord] | None = None) -> None:
         if records is None:
             res = self.res_var.get().strip()
-            records = self.history.current_records(res) if res else []
+            records = ((self.history.current_records(res)
+                        + self.history.pending_records(res)) if res else [])
         previous = self.history_tree.selection()
-        self.history_tree.delete(*self.history_tree.get_children())
+        self.history_table.clear()
         self.history_ids.clear()
         for rec in reversed(records):
-            iid = self.history_tree.insert("", "end", values=(
+            iid = self.history_table.insert("", "end", values=(
                 rec.source_label or rec.source_key,
                 rec.target_label or rec.target_key,
                 rec.source_type or "-",
                 rec.status_label,
                 rec.replaced,
-                rec.batch_label,
+                rec.appearance_label,
                 rec.time,
             ))
             self.history_ids[iid] = rec
         active = [rec for rec in records if rec.status != "pending"]
         pending = [rec for rec in records if rec.status == "pending"]
+        self._sync_reapply_button(bool(pending))
         if pending:
             self.history_count_label.configure(
                 text=f"{len(active)} 项已应用 · {len(pending)} 项待处理")
@@ -1672,6 +1705,13 @@ class SwapTab(tk.Frame):
         if target is not None:
             self.history_tree.selection_set(target)
             self.history_tree.focus(target)
+
+    def _sync_reapply_button(self, has_pending: bool) -> None:
+        """没有待处理记录时，“重新应用待处理”保持灰色不可点。"""
+        button = getattr(self, "reapply_button", None)
+        if button is None:
+            return
+        button.configure(state="normal" if has_pending else "disabled")
 
     @staticmethod
     def _history_summary(records: list[SwapRecord]) -> str:
@@ -2812,18 +2852,15 @@ class SwapTab(tk.Frame):
         columns = ("category", "packages", "status", "time", "size", "affected")
         tree = ttk.Treeview(body, columns=columns, show="headings",
                             selectmode="extended")
-        for col, text, width_ in (
-            ("category", "类别", 90),
-            ("packages", "资源包", 270),
-            ("status", "原始备份状态", 110),
-            ("time", "备份时间", 145),
-            ("size", "大小", 80),
-            ("affected", "会影响", 90),
-        ):
-            sample = "2012-07-31 06:56:35" if col == "time" else ""
-            tree.heading(col, text=text, anchor="center")
-            tree.column(col, width=fit_column_width(self.theme, width_, text, sample),
-                        anchor="center", stretch=False)
+        restore_table = AdaptiveColumns(tree, self.theme, (
+            TableColumn("category", "类别", 90, adaptive=True, weight=1),
+            TableColumn("packages", "资源包", 270, adaptive=True, weight=4),
+            TableColumn("status", "原始备份状态", 110),
+            TableColumn("time", "备份时间", 145,
+                        sample="2012-07-31 06:56:35"),
+            TableColumn("size", "大小", 80, sample="999.9 MB"),
+            TableColumn("affected", "会影响", 90, sample="999 项"),
+        ))
         tree.tag_configure("stale", foreground=c["danger"])
         tree.tag_configure("unknown", foreground=c["muted"])
         sb = ttk.Scrollbar(body, orient="vertical", command=tree.yview)
@@ -2835,13 +2872,13 @@ class SwapTab(tk.Frame):
 
         def refresh() -> None:
             previous = set(tree.selection())
-            tree.delete(*tree.get_children())
+            restore_table.clear()
             ids.clear()
             current = self.history.current_records(res_dir)
             for group in groups:
                 keys = self._affected_source_keys(res_dir, group.packages)
                 recs = [rec for rec in current if rec.source_key in keys]
-                iid = tree.insert("", "end", values=(
+                iid = restore_table.insert("", "end", values=(
                     group.label,
                     "、".join(package.name for package in group.packages),
                     group.state_label,
@@ -3186,7 +3223,7 @@ class SwapTab(tk.Frame):
         RoundButton(footer, self.theme, "关闭",
                     command=win.destroy).pack(side="right")
         RoundButton(footer, self.theme, "恢复选中", variant="primary",
-                    command=do_restore).pack(side="right", padx=(gap, 0))
+                    command=do_restore).pack(side="right", padx=(gap, 10))
         RoundButton(footer, self.theme, "全部恢复", variant="primary",
                     command=lambda: do_restore(list(groups))).pack(
                         side="right", padx=(gap, 0))

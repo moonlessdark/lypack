@@ -98,6 +98,29 @@ class SwapRecord:
         return f"批量 {self.batch_size} 件" if self.batch_size > 1 else "单件"
 
     @property
+    def uses_appearance_style(self) -> bool:
+        """这条记录是否使用了“武技外观”（整套外观武技）。
+
+        新记录看 ``effect_mode``；旧记录可能只在 ``replacements`` 里留下
+        ``style:<ID>`` 目标，或在 ``effect_patches`` 里保存了风格块。
+        """
+        mode = (self.effect_mode or "").strip().lower()
+        if mode == "style" or mode.startswith("style:"):
+            return True
+        for pair in self.replacements:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2 \
+                    and str(pair[1]).startswith("style:"):
+                return True
+        for patch in self.effect_patches:
+            if isinstance(patch, dict) and patch.get("style"):
+                return True
+        return False
+
+    @property
+    def appearance_label(self) -> str:
+        return "是" if self.uses_appearance_style else "否"
+
+    @property
     def status_label(self) -> str:
         return "待重新应用" if self.status == "pending" else "已应用"
 

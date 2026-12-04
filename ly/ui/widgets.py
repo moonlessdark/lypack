@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import tkinter as tk
+from dataclasses import dataclass
 from pathlib import Path
 from tkinter import ttk
 from typing import Callable, Iterable
@@ -29,6 +30,211 @@ def fit_column_width(theme: Theme, design_width: int, *texts: str) -> int:
     """
     need = max((theme.font.measure(text) for text in texts if text), default=0)
     return max(theme.px(design_width), need + theme.px(16))
+
+
+@dataclass(frozen=True)
+class TableColumn:
+    """自适应表格的一列定义。
+
+    ``adaptive`` 为 True 的列（资源路径 / 名称等）按窗口宽度分配剩余空间；
+    其余的列（时间 / 状态 / 大小等）使用 ``width`` 的固定设计宽度，
+    避免这些短字段跟着窗口一起被拉宽或压缩。
+    """
+
+    key: str
+    title: str
+    width: int = 120
+    adaptive: bool = False
+    weight: int = 1
+    anchor: str = "center"
+    sample: str = ""
+    min_width: int = 48
+
+
+class AdaptiveColumns:
+    """让 Treeview 列宽随控件宽度自适应，并把超出列宽的文本截断为“…”"""
+
+    RENDER_DELAY_MS = 60
+    # 单元格左右留白（96 DPI 设计像素），截断时预留出来，避免顶到边框。
+    # 与 fit_column_width() 的 +16 保持一致，固定宽度的“修改时间”才刚好放下。
+    CELL_PADDING = 16
+    MIN_WIDTH = 24
+    CACHE_LIMIT = 6000
+
+    def __init__(self, tree: ttk.Treeview, theme: Theme,
+                 columns: Iterable[TableColumn]) -> None:
+        self.tree = tree
+        self.theme = theme
+        self.columns = list(columns)
+        self._font = theme.font
+        self._raw: dict[str, tuple[str, ...]] = {}
+        self._widths: dict[str, int] = {}
+        self._cache: dict[tuple[str, int], str] = {}
+        self._pending = None
+        for col in self.columns:
+            tree.heading(col.key, text=col.title, anchor="center")
+            tree.column(col.key, anchor=col.anchor, stretch=False,
+                        minwidth=theme.px(self.MIN_WIDTH))
+        self._apply_widths(theme.px(sum(col.width for col in self.columns)))
+        tree.bind("<Configure>", self._on_configure, add="+")
+
+    # ------------------------------------------------------------ 插入
+    def insert(self, parent: str = "", index="end", *,
+               values: Iterable[object], iid: str | None = None,
+               tags: tuple[str, ...] | list[str] = ()) -> str:
+        raw = tuple("" if value is None else str(value) for value in values)
+        shown = self._truncate(raw)
+        if iid is None:
+            new_iid = self.tree.insert(parent, index, values=shown, tags=tags)
+        else:
+            new_iid = self.tree.insert(parent, index, iid=iid, values=shown,
+                                       tags=tags)
+        self._raw[new_iid] = raw
+        return new_iid
+
+    def clear(self) -> None:
+        children = self.tree.get_children("")
+        if children:
+            self.tree.delete(*children)
+        self._raw.clear()
+
+    # ------------------------------------------------------------ 布局
+    def _on_configure(self, event=None) -> None:
+        if event is not None and getattr(event, "widget", None) is not self.tree:
+            return
+        if self._pending is not None:
+            try:
+                self.tree.after_cancel(self._pending)
+            except tk.TclError:
+                pass
+        try:
+            self._pending = self.tree.after(self.RENDER_DELAY_MS, self._layout)
+        except tk.TclError:
+            self._pending = None
+
+    def _layout(self) -> None:
+        self._pending = None
+        try:
+            if not self.tree.winfo_exists():
+                return
+            self._apply_widths(self.tree.winfo_width())
+        except tk.TclError:
+            pass
+
+    def _apply_widths(self, width: int) -> None:
+        widths = self._compute_widths(width)
+        if widths == self._widths:
+            return
+        self._widths = widths
+        for key, value in widths.items():
+            try:
+                self.tree.column(key, width=max(1, value))
+            except tk.TclError:
+                return
+        self._render()
+
+    def _compute_widths(self, width: int) -> dict[str, int]:
+        px = self.theme.px
+        widths: dict[str, int] = {}
+        fixed_total = 0
+        flexible: list[TableColumn] = []
+        for col in self.columns:
+            if col.adaptive:
+                flexible.append(col)
+                continue
+            value = max(
+                fit_column_width(self.theme, col.width, col.title, col.sample),
+                self.theme.font_bold.measure(col.title) + px(16),
+            )
+            widths[col.key] = value
+            fixed_total += value
+        if not flexible:
+            return widths
+
+        # 窗口宽度已知时按真实宽度分配，否则先退回设计宽度。
+        if width <= 1:
+            for col in flexible:
+                widths[col.key] = px(col.width)
+            return widths
+
+        available = max(0, width - fixed_total - px(2))
+        minimums = {
+            col.key: max(px(col.min_width),
+                         self.theme.font_bold.measure(col.title) + px(16))
+            for col in flexible
+        }
+        minimum_total = sum(minimums.values())
+        total_weight = sum(max(1, col.weight) for col in flexible) or 1
+
+        if available >= minimum_total:
+            extra = available - minimum_total
+            remaining = extra
+            for index, col in enumerate(flexible):
+                if index == len(flexible) - 1:
+                    share = remaining
+                else:
+                    share = int(extra * max(1, col.weight) / total_weight)
+                    remaining -= share
+                widths[col.key] = minimums[col.key] + share
+        else:
+            # 窗口太窄：按比例压缩，至少保留一个能显示“…”的宽度。
+            ratio = available / minimum_total if minimum_total else 0
+            floor = px(self.MIN_WIDTH)
+            for col in flexible:
+                widths[col.key] = max(floor, int(minimums[col.key] * ratio))
+        return widths
+
+    # ------------------------------------------------------------ 截断
+    def _truncate(self, values: tuple[str, ...]) -> tuple[str, ...]:
+        shown = []
+        for index, value in enumerate(values):
+            if index >= len(self.columns):
+                shown.append(value)
+                continue
+            col = self.columns[index]
+            width = self._widths.get(col.key, 0)
+            limit = width - self.theme.px(self.CELL_PADDING)
+            shown.append(self._ellipsize(value, limit))
+        return tuple(shown)
+
+    def _ellipsize(self, text: str, limit: int) -> str:
+        if not text or limit <= 0:
+            return "" if text else text
+        if self._font.measure(text) <= limit:
+            return text
+        cache_key = (text, limit)
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            return cached
+        ellipsis = "…"
+        ellipsis_width = self._font.measure(ellipsis)
+        if limit <= ellipsis_width:
+            result = ellipsis
+        else:
+            low, high = 0, len(text)
+            while low < high:
+                middle = (low + high + 1) // 2
+                if self._font.measure(text[:middle]) + ellipsis_width <= limit:
+                    low = middle
+                else:
+                    high = middle - 1
+            result = text[:low] + ellipsis
+        if len(self._cache) > self.CACHE_LIMIT:
+            self._cache.clear()
+        self._cache[cache_key] = result
+        return result
+
+    def _render(self) -> None:
+        if not self._raw:
+            return
+        existing = set(self.tree.get_children(""))
+        for iid in [key for key in self._raw if key not in existing]:
+            self._raw.pop(iid, None)
+        for iid, raw in list(self._raw.items()):
+            try:
+                self.tree.item(iid, values=self._truncate(raw))
+            except tk.TclError:
+                self._raw.pop(iid, None)
 
 
 def rounded_rect(canvas: tk.Canvas, x1: float, y1: float, x2: float, y2: float,
