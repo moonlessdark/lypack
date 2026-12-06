@@ -12,6 +12,14 @@
 
 ---
 
+## 界面预览
+
+<p align="center"><img src="assets/screenshots/MainGui.PNG" width="720" alt="蓝羽 · 九阴资源包工具主界面（一键换装页）"></p>
+
+> 主界面：一键换装页。左侧“当前物品”改为右侧“改为外观”，多件加入待修改清单后统一应用。
+
+---
+
 ## 功能
 
 ### 资源包管理
@@ -39,6 +47,19 @@
 - **游戏运行保护**：改写文件前检测 `fxgame.exe` / `fxlaunch.exe` 等进程，游戏未退出时禁止操作
 
 > 身份装、武器、坐骑、饰品的细分规则与数据来源见 [`AGENT.md`](AGENT.md) 第 5、6 节。换装数据已按 2026-12 客户端校准；衣服风物志与武器风物志已进游戏确认，坐骑、饰品、身份装建议先用副本 + 小号验证。
+
+> 下图：把「遁入永夜白(昼王服)」改为「星尊袍」后的游戏内效果（正面 / 背面）。
+
+<table>
+  <tr>
+    <td align="center"><img src="assets/screenshots/effect-front.jpg" width="480" alt="星尊袍效果 · 正面"></td>
+    <td align="center"><img src="assets/screenshots/effect-back.jpg" width="480" alt="星尊袍效果 · 背面"></td>
+  </tr>
+  <tr>
+    <td align="center">正面</td>
+    <td align="center">背面</td>
+  </tr>
+</table>
 
 ---
 
@@ -75,6 +96,7 @@ lypack/
 ├─ ly/ui/                    # 主窗口、资源包页、换装页、主题
 ├─ tools/                    # 演示数据与更新日志生成
 ├─ tests/                    # 回归测试
+├─ Res/                      # README 界面截图与游戏内效果图
 └─ AGENT.md                  # 开发说明、真实客户端校准记录
 ```
 
