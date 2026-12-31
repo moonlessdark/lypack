@@ -7,6 +7,28 @@
 
 暂无暂存改动。
 
+## [2.1.3] - 2026-12-31
+
+### 新增
+
+- 新增 ly/updater.py：读取 Release 中的 version.txt，按数字段比较版本号；直连与加速线路依次回退，全部失败返回 None，不误报为最新版本。
+- ly/links.py 新增 VERSION_ASSET_NAME 与 latest_version_url()；ly/ui/update_dialog.py 改为后台检查，确认有新版本后才显示下载按钮、加速线路与更新步骤；更新说明窗口底部按钮改为“获取新版本”。
+
+### 优化
+
+- ly/core/catalog.py 的 ArtItem 新增 is_zhenpai；_build_card_items() 按原始 Name 是否含“镇派神兵”或共用同 ConfigID 的限时变体识别 13 件镇派神兵（含名字无后缀的刑天血斧），并纳入搜索。
+- ly/ui/swap_tab.py 列表名称前新增 ⚔ 标识（_ZHENPAI_MARK），与 ✦ 特效、❖ 外观武技、✓ 已替换标记并列显示；名称悬浮提示补充标记说明。
+- ly/core/cache.py 的 CATALOG_CACHE_SCHEMA 升到 25，旧目录缓存自动失效并重建。
+
+### 修复
+
+- ly/core/catalog.py 调整 load_catalog() 去重逻辑：equipment 条目仍是“其他”分类而 card 条目已归入风物志分类时保留 card，避免镇派神兵等风物志武器被装备条目吞掉。
+- ly/core/catalog.py 的 _DAY_LIMIT_RE 改为匹配括号内出现“数字+天”的限时后缀（如“冷月刀（镇派神兵7天）”），不再漏掉带前缀的限时名称。
+- ly/core/cache.py 的 CATALOG_CACHE_SCHEMA 从 22 升到 23，旧目录缓存自动失效并重建。
+- ly/core/effectplan.py 新增 parse_effect_item_models()，按 EffectItem 名提取 SubEffect Model；catalog.py 的 _build_card_items() 读取 card.ini 的 MainSkillID / FemaleSkillID / effect_id 指向的专属特效（如星沉渊的 fwz_weapon_1697），写入 ArtItem.exclusive_effects 并纳入“特效”显示与搜索；顺带修复 fwz_wepaon 历史拼写。
+- ly/core/appearance.py 的 _read_base_asset() 改为公开的 read_base_asset()；catalog.py 读取 actioneffect.xml 时改走原始资源包，避免旧覆盖层遮蔽客户端更新新增的专属特效块。
+- ly/core/cache.py 的 CATALOG_CACHE_SCHEMA 升到 24，旧目录缓存自动失效并重建。
+
 ## [2.1.2] - 2026-12-04
 
 ### 新增

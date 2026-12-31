@@ -1556,6 +1556,8 @@ def test_day_limited_removed() -> None:
     assert catalog_mod.is_day_limited("墨子剑鞘（1天）")
     assert catalog_mod.is_day_limited("墨子剑鞘(30天)")
     assert catalog_mod.is_day_limited("墨子剑鞘（7 天）")
+    assert catalog_mod.is_day_limited("冷月刀（镇派神兵7天）")
+    assert not catalog_mod.is_day_limited("冷月刀（镇派神兵）")
     assert not catalog_mod.is_day_limited("墨子剑鞘")
     assert not catalog_mod.is_day_limited("墨子剑鞘（永久）")
 
@@ -1594,6 +1596,108 @@ def test_day_limited_removed() -> None:
         assert any("天数限制" in w for w in cat.warnings), cat.warnings
         clear_asset_index(res)
         print("day limited resources OK")
+
+
+def test_card_overrides_equipment_duplicate() -> None:
+    """同名同模型的普通装备与风物志卡牌重复时保留卡牌，并排除限时卡。"""
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        shutil.copytree(DEMO_RES, res)
+        pkg_path = res / "ini.package"
+        with PckPackage.open(pkg_path) as pkg:
+            entries = [(e.name, pkg.read_entry(e)) for e in pkg.entries]
+        equipment_name = r"res\share\item\equipment.ini"
+        card_name = r"res\share\rule\card.ini"
+        model = r"res\obj\char\g_qingyi\g_qingyi.xmod"
+        updated = []
+        for name, data in entries:
+            text = decode_text(data)
+            if name == equipment_name:
+                text += (
+                    "\r\n[LeaderBladeTest]\r\n"
+                    "Name=测试镇派刀\r\n"
+                    "QName=LeaderBladeTest\r\n"
+                    f"MaleModel={model}\r\n"
+                    f"FemaleModel={model}\r\n"
+                    "EquipType=Weapon\r\n"
+                    "ItemType=101\r\n"
+                    "NeedSex=2\r\n"
+                )
+                data = text.encode("utf-8")
+            elif name == card_name:
+                text += (
+                    "\r\n[9001]\r\n"
+                    "Name=测试镇派刀\r\n"
+                    "MainType=1\r\n"
+                    "ItemType=101\r\n"
+                    "SubType=3\r\n"
+                    f"MaleModelData=Weapon,{model}\r\n"
+                    f"FemaleModelData=Weapon,{model}\r\n"
+                    "\r\n[9002]\r\n"
+                    "Name=测试镇派刀（镇派神兵7天）\r\n"
+                    "MainType=1\r\n"
+                    "ItemType=101\r\n"
+                    "SubType=3\r\n"
+                    f"MaleModelData=Weapon,{model}\r\n"
+                    f"FemaleModelData=Weapon,{model}\r\n"
+                )
+                data = text.encode("utf-8")
+            updated.append(WriteEntry(name, data))
+        write_package(pkg_path, updated)
+        clear_asset_index(res)
+
+        cat = swapper.load_catalog(res)
+        by_key = {it.key: it for it in cat.items}
+        assert "leaderbladetest" not in by_key, by_key.keys()
+        blade = by_key["card:9001"]
+        assert blade.category == "武器"
+        assert blade.subcategory == "风物志·武器"
+        assert blade.detail_type == "单刀"
+        assert "card:9002" not in by_key
+        got = cat.filter("", category="武器")
+        assert [it.key for it in got] == ["card:9001"]
+        clear_asset_index(res)
+        print("card duplicate equipment kept OK")
+
+
+def test_zhenpai_marker_data() -> None:
+    """13 件镇派神兵要标记 is_zhenpai，包含名字里没有后缀的刑天血斧。"""
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        write_package(res / "gui_special.package", [
+            WriteEntry(r"res\gui\special\card\1758.png", b"CARD-1758"),
+            WriteEntry(r"res\gui\special\card\1769.png", b"CARD-1769"),
+            WriteEntry(r"res\gui\special\card\218.png", b"CARD-218"),
+            WriteEntry(r"res\gui\special\card\1783.png", b"CARD-1783"),
+        ])
+        clear_asset_index(res)
+        card = {
+            "1758": {
+                "MainType": "1", "ItemType": "101", "SubType": "3",
+                "ConfigID": "17200", "Name": "冷月刀（镇派神兵）",
+            },
+            "1769": {
+                "MainType": "1", "ItemType": "129", "SubType": "11",
+                "ConfigID": "55520", "Name": "刑天血斧",
+            },
+            "1783": {
+                "MainType": "1", "ItemType": "129", "SubType": "11",
+                "ConfigID": "55520", "Name": "刑天血斧（镇派神兵7天）",
+            },
+            "218": {
+                "MainType": "1", "ItemType": "102", "SubType": "1",
+                "ConfigID": "14043", "Name": "倚天剑鞘",
+            },
+        }
+        items, _unresolved = catalog_mod._build_card_items(res, card, {}, {})
+        by_key = {item.key: item for item in items}
+        assert by_key["card:1758"].is_zhenpai
+        assert by_key["card:1769"].is_zhenpai
+        assert by_key["card:1769"].matches("镇派神兵")
+        assert not by_key["card:218"].is_zhenpai
+        clear_asset_index(res)
+    print("zhenpai marker data OK")
 
 
 def test_wudao_catalog_hidden() -> None:
@@ -2578,6 +2682,92 @@ def test_waist_effect_swap() -> None:
         print("waist effect swap OK")
 
 
+def test_card_exclusive_effects() -> None:
+    """卡牌专属特效：MainSkillID / FemaleSkillID / effect_id 指向的块要显示。"""
+    xml = (
+        "<Effect>\n"
+        '\t<EffectItem Name="fwz_weapon_1697" ActionEndDelete="true">\n'
+        '\t\t<SubEffect Type="1" Model="fwz_weapon_1697"/>\n'
+        "\t</EffectItem>\n"
+        '\t<EffectItem Name="fwz_cloth_267">\n'
+        '\t\t<SubEffect Type="1" Model="light_move_267"/>\n'
+        "\t</EffectItem>\n"
+        '\t<EffectItem Name="fwz_weapon_386">\n'
+        '\t\t<SubEffect Type="1" Model="fwz_weapon_386"/>\n'
+        "\t</EffectItem>\n"
+        "</Effect>\n"
+    )
+    named = effectplan.parse_effect_item_models(xml)
+    assert named["fwz_weapon_1697"] == ["fwz_weapon_1697"]
+    assert named["fwz_cloth_267"] == ["light_move_267"]
+    # 原有 card<ID> 解析结果保持不变
+    assert effectplan.parse_card_effect_models(xml) == {}
+
+    with tempfile.TemporaryDirectory() as td:
+        res = Path(td) / "res"
+        res.mkdir()
+        write_package(res / "gui_special.package", [
+            WriteEntry(r"res\gui\special\card\1697.png", b"CARD-1697"),
+            WriteEntry(r"res\gui\special\card\267.png", b"CARD-267"),
+            WriteEntry(r"res\gui\special\card\386.png", b"CARD-386"),
+            WriteEntry(r"res\gui\special\card\999.png", b"CARD-999"),
+        ])
+        # 覆盖层里的旧 actioneffect.xml 不应遮蔽原始包里的新特效块。
+        write_package(res / "ini.package", [
+            WriteEntry(effectplan.ACTION_EFFECT_PATH, xml.encode("utf-8")),
+        ])
+        write_package(res / "lypack_override.package", [
+            WriteEntry(effectplan.ACTION_EFFECT_PATH, b"<Effect></Effect>"),
+        ])
+        clear_asset_index(res)
+        assert appearance.read_base_asset(
+            res, effectplan.ACTION_EFFECT_PATH) == xml.encode("utf-8")
+
+        card = {
+            "1697": {
+                "MainType": "1", "ItemType": "102", "SubType": "1",
+                "Name": "星河剑",
+                "MainSkillID": "fwz_weapon_1697",
+                "FemaleSkillID": "fwz_weapon_1697",
+            },
+            "267": {
+                "MainType": "2", "ItemType": "180", "SubType": "1",
+                "Name": "鬼面修罗衣", "effect_id": "fwz_cloth_267",
+            },
+            "386": {
+                "MainType": "1", "ItemType": "101", "SubType": "1",
+                "Name": "归觐刀法",
+                "MainSkillID": "fwz_wepaon_386",
+                "FemaleSkillID": "fwz_wepaon_386",
+            },
+            "999": {
+                "MainType": "1", "ItemType": "102", "SubType": "1",
+                "Name": "缺少特效块",
+                "MainSkillID": "fwz_missing_999",
+                "FemaleSkillID": "fwz_missing_999",
+            },
+        }
+        items, _unresolved = catalog_mod._build_card_items(
+            res, card, {}, {},
+            action_effects=effectplan.parse_card_effect_models(xml),
+            effect_item_models=effectplan.parse_effect_item_models(xml))
+        by_key = {item.key: item for item in items}
+        sword = by_key["card:1697"]
+        assert sword.exclusive_effects == ["fwz_weapon_1697"]
+        assert sword.action_effects == []
+        assert sword.effect_label == "fwz_weapon_1697"
+        assert sword.matches("fwz_weapon_1697")
+        cloth = by_key["card:267"]
+        assert cloth.effect_label == "light_move_267"
+        typo = by_key["card:386"]
+        assert typo.effect_label == "fwz_weapon_386"
+        missing = by_key["card:999"]
+        assert missing.exclusive_effects == []
+        assert missing.effect_label == ""
+        clear_asset_index(res)
+    print("card exclusive effects OK")
+
+
 def test_identity_whitelist() -> None:
     """attire_origin.ini 白名单：只保留当前可用身份装，并覆盖分类。"""
     text = (
@@ -2858,6 +3048,82 @@ def test_links() -> None:
     print("links OK")
 
 
+def test_updater() -> None:
+    """版本检查：解析、比较、线路回退与失败兜底。"""
+    from ly import links, updater
+
+    version_url = links.latest_version_url()
+    assert version_url.endswith(
+        "/releases/latest/download/" + links.VERSION_ASSET_NAME)
+    version_bust = links.latest_version_url(cache_bust=True)
+    assert version_bust.startswith(version_url) and "?t=" in version_bust
+
+    assert updater.parse_version("\ufeff v2.1.3 \r\n") == (2, 1, 3)
+    assert updater.parse_version("2.1") == (2, 1)
+    for bad in ("", "v", "2.1.x", "2.1.3-beta", "not a version"):
+        assert updater.parse_version(bad) is None, bad
+
+    assert updater.is_newer("2.1.3", "2.1.2")
+    assert updater.is_newer("2.1.10", "2.1.9")
+    assert updater.is_newer("v2.2", "2.1.9")
+    assert not updater.is_newer("2.1.2", "2.1.2")
+    assert not updater.is_newer("2.1.2", "2.1.2.0")
+    assert not updater.is_newer("2.1.1", "2.1.2")
+    assert not updater.is_newer("bad", "2.1.2")
+    assert not updater.is_newer("2.1.3", "bad")
+
+    urls = updater.version_urls()
+    assert urls[0].startswith("https://github.com/")
+    assert len(urls) == 1 + len(links.ACCELERATORS)
+    for url, acc in zip(urls[1:], links.ACCELERATORS):
+        assert url.startswith(acc.prefix.rstrip("/") + "/")
+
+    class _FakeResp:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+
+        def read(self, n: int = -1) -> bytes:
+            return self._data[:n]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    original = updater.urllib.request.urlopen
+    calls: list[str] = []
+
+    def fake_urlopen(request, timeout=0):
+        calls.append(request.full_url)
+        if len(calls) == 1:
+            raise OSError("blocked")
+        if len(calls) == 2:
+            return _FakeResp(b"<html>proxy error</html>")
+        return _FakeResp(b"\xef\xbb\xbf2.1.3\r\n")
+
+    try:
+        updater.urllib.request.urlopen = fake_urlopen
+        got = updater.fetch_latest_version(
+            ["https://example.invalid/1", "https://example.invalid/2",
+             "https://example.invalid/3"], timeout=0.1)
+        assert got == "2.1.3", got
+        assert calls == ["https://example.invalid/1",
+                         "https://example.invalid/2",
+                         "https://example.invalid/3"], calls
+
+        def fail_urlopen(request, timeout=0):
+            raise OSError("offline")
+
+        updater.urllib.request.urlopen = fail_urlopen
+        assert updater.fetch_latest_version(
+            ["https://example.invalid/1", "https://example.invalid/2"],
+            timeout=0.1) is None
+    finally:
+        updater.urllib.request.urlopen = original
+    print("updater OK")
+
+
 def test_changelog() -> None:
     """更新日志、客户简版与版本号必须一致。"""
     import importlib.util
@@ -2999,6 +3265,8 @@ def main() -> None:
     test_card_icon()
     test_missing_model_items()
     test_day_limited_removed()
+    test_card_overrides_equipment_duplicate()
+    test_zhenpai_marker_data()
     test_wudao_catalog_hidden()
     test_weapon_model_mapping()
     test_accessories()
@@ -3013,6 +3281,7 @@ def main() -> None:
     test_appearance_card_resolver()
     test_appearance_card_filter()
     test_waist_effect_swap()
+    test_card_exclusive_effects()
     test_identity_whitelist()
     test_identity_grouping()
     test_special_identity_category()
@@ -3022,6 +3291,7 @@ def main() -> None:
     test_validate_res_dir()
     test_gameproc()
     test_links()
+    test_updater()
     test_changelog()
     shutil.rmtree(_CACHE_TMP, ignore_errors=True)
     shutil.rmtree(_META_TMP, ignore_errors=True)

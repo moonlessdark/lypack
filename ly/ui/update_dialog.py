@@ -11,12 +11,14 @@
 from __future__ import annotations
 
 import hashlib
+import queue
+import threading
 import tkinter as tk
 import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
-from .. import links
+from .. import links, updater
 from ..version import APP_NAME, APP_VERSION, BUILD_INFO
 from .theme import Theme
 from .widgets import RoundButton
@@ -38,7 +40,7 @@ def _open_url(parent: tk.Misc, url: str) -> None:
 
 
 class UpdateDialog(tk.Toplevel):
-    """“检查更新”窗口：版本信息 + 下载线路 + 更新步骤。"""
+    """“获取新版本”窗口：先检查 version.txt，确认有新版才显示下载区。"""
 
     def __init__(self, parent: tk.Misc, theme: Theme, *,
                  on_close=None) -> None:
@@ -48,6 +50,11 @@ class UpdateDialog(tk.Toplevel):
         self._on_close = on_close
         self._closed = False
         self._flash_after: str | None = None
+        self._poll_after: str | None = None
+        self._checking = False
+        self._check_queue: queue.Queue[str | None] = queue.Queue()
+        self._download_area: tk.Frame | None = None
+        self._spacer: tk.Frame | None = None
         self._link_buttons: list[RoundButton] = []
         self._hash_win: HashDialog | None = None
 
@@ -61,6 +68,7 @@ class UpdateDialog(tk.Toplevel):
         self.bind("<Escape>", lambda _e: self.close())
         self._build()
         self._fit_and_center()
+        self._start_check()
 
     def _fit_and_center(self) -> None:
         """按内容实际高度定尺寸，并压回屏幕可用区域。"""
@@ -88,9 +96,11 @@ class UpdateDialog(tk.Toplevel):
 
         tk.Label(pad, text="检查更新", bg=c["surface"], fg=c["ink"],
                  font=self.theme.font_title, anchor="w").pack(fill="x")
-        tk.Label(pad, text=f"当前版本 v{APP_VERSION} · 最新版本以发布页标题为准",
-                 bg=c["surface"], fg=c["muted"], font=self.theme.font_small,
-                 anchor="w").pack(fill="x", pady=(px(2), px(10)))
+        self._subtitle = tk.Label(
+            pad, text=f"当前版本 v{APP_VERSION} · 正在检查新版本…",
+            bg=c["surface"], fg=c["muted"], font=self.theme.font_small,
+            anchor="w")
+        self._subtitle.pack(fill="x", pady=(px(2), px(10)))
 
         if not links.is_configured():
             tk.Label(
@@ -103,8 +113,9 @@ class UpdateDialog(tk.Toplevel):
                 fill="x", pady=(0, px(10)))
 
         self._build_release_section(pad)
-        self._build_routes(pad)
-        self._build_steps(pad)
+        # 下载区先建好但不 pack：只有确认发现新版本后才显示。
+        self._download_area = tk.Frame(pad, bg=c["surface"])
+        self._build_download_section(self._download_area)
 
         # 先占住底部，再让中间的空白吸收剩余高度，避免窗口拉高时
         # 内容全部挤在顶部、按钮悬在半空。
@@ -118,7 +129,8 @@ class UpdateDialog(tk.Toplevel):
         self._status = tk.Label(pad, text="", bg=c["surface"], fg=c["accent"],
                                 font=self.theme.font_small, anchor="w")
         self._status.pack(side="bottom", fill="x", pady=(px(4), 0))
-        tk.Frame(pad, bg=c["surface"]).pack(fill="both", expand=True)
+        self._spacer = tk.Frame(pad, bg=c["surface"])
+        self._spacer.pack(fill="both", expand=True)
 
         if not links.is_configured():
             for button in self._link_buttons:
@@ -134,13 +146,34 @@ class UpdateDialog(tk.Toplevel):
                                variant="primary",
                                command=lambda: _open_url(self, links.releases_url()))
         open_btn.pack(side="left")
-        copy_btn = RoundButton(row, self.theme, "复制官方下载链接",
-                               variant="soft",
-                               command=lambda: self._copy(
-                                   links.latest_asset_url(cache_bust=True),
-                                   "已复制官方下载链接"))
+        self._recheck_btn = RoundButton(
+            row, self.theme, "重新检查", variant="ghost",
+            command=self._start_check)
+        self._recheck_btn.pack(side="left", padx=(px(8), 0))
+        self._link_buttons.extend((open_btn, self._recheck_btn))
+
+    def _build_download_section(self, parent: tk.Frame) -> None:
+        """发现新版本后才显示的下载按钮、加速线路与更新步骤。"""
+        c = self.theme.colors
+        px = self.theme.px
+
+        row = tk.Frame(parent, bg=c["surface"])
+        row.pack(fill="x", pady=(px(12), 0))
+        download_btn = RoundButton(
+            row, self.theme, "下载最新版本", variant="primary",
+            command=lambda: _open_url(
+                self, links.latest_asset_url(cache_bust=True)))
+        download_btn.pack(side="left")
+        copy_btn = RoundButton(
+            row, self.theme, "复制官方下载链接", variant="soft",
+            command=lambda: self._copy(
+                links.latest_asset_url(cache_bust=True),
+                "已复制官方下载链接"))
         copy_btn.pack(side="left", padx=(px(8), 0))
-        self._link_buttons.extend((open_btn, copy_btn))
+        self._link_buttons.extend((download_btn, copy_btn))
+
+        self._build_routes(parent)
+        self._build_steps(parent)
 
     def _build_routes(self, parent: tk.Frame) -> None:
         c = self.theme.colors
@@ -218,6 +251,77 @@ class UpdateDialog(tk.Toplevel):
                      font=self.theme.font, anchor="w").pack(fill="x")
 
     # ------------------------------------------------------------ 行为
+    def _start_check(self) -> None:
+        """启动后台检查；结果通过队列回到 Tk 主线程，避免跨线程操作控件。"""
+        if self._closed or self._checking:
+            return
+        if not links.is_configured():
+            self._subtitle.configure(
+                text=f"当前版本 v{APP_VERSION} · 发布地址尚未配置")
+            return
+        self._checking = True
+        self._recheck_btn.configure(state="disabled")
+        self._subtitle.configure(
+            text=f"当前版本 v{APP_VERSION} · 正在检查新版本…")
+        self._status.configure(text="")
+        self._hide_download_area()
+        threading.Thread(target=self._check_worker, daemon=True).start()
+        self._poll_after = self.after(100, self._poll_check)
+
+    def _check_worker(self) -> None:
+        self._check_queue.put(updater.fetch_latest_version())
+
+    def _poll_check(self) -> None:
+        self._poll_after = None
+        if self._closed:
+            return
+        try:
+            latest = self._check_queue.get_nowait()
+        except queue.Empty:
+            self._poll_after = self.after(100, self._poll_check)
+            return
+        self._checking = False
+        if links.is_configured():
+            self._recheck_btn.configure(state="normal")
+        self._apply_check_result(latest)
+
+    def _apply_check_result(self, latest: str | None) -> None:
+        c = self.theme.colors
+        if latest is None:
+            # 网络失败按“无法检查”提示，不能当成已是最新版本。
+            self._subtitle.configure(
+                text=f"当前版本 v{APP_VERSION} · 检查新版本失败")
+            self._status.configure(
+                text="暂时无法读取版本信息，请点击“重新检查”或前往发布页确认。",
+                fg=c["danger"])
+            return
+        if updater.is_newer(latest, APP_VERSION):
+            self._subtitle.configure(
+                text=f"当前版本 v{APP_VERSION} · 发现新版本 v{latest}")
+            self._status.configure(
+                text=f"发现新版本 v{latest}，请下载后按下方步骤更新。",
+                fg=c["accent"])
+            self._show_download_area()
+            return
+        self._subtitle.configure(
+            text=f"当前版本 v{APP_VERSION} · 已是最新版本")
+        self._status.configure(text="当前已是最新版本，无需下载。", fg=c["accent"])
+
+    def _hide_download_area(self) -> None:
+        if self._download_area is None:
+            return
+        if self._download_area.winfo_manager():
+            self._download_area.pack_forget()
+            self._fit_and_center()
+
+    def _show_download_area(self) -> None:
+        if self._download_area is None or self._spacer is None:
+            return
+        if self._download_area.winfo_manager():
+            return
+        self._download_area.pack(fill="x", before=self._spacer)
+        self._fit_and_center()
+
     def _route_url(self, prefix: str) -> str:
         """点击时才生成 URL，确保 ?t= 缓存参数是最新的。"""
         return links.accelerated_url(
@@ -260,9 +364,11 @@ class UpdateDialog(tk.Toplevel):
         if self._closed:
             return
         self._closed = True
-        if self._flash_after is not None:
+        for after_id in (self._flash_after, self._poll_after):
+            if after_id is None:
+                continue
             try:
-                self.after_cancel(self._flash_after)
+                self.after_cancel(after_id)
             except tk.TclError:
                 pass
         callback = self._on_close

@@ -39,7 +39,10 @@ INDEX_CACHE_SCHEMA = 1
 # 18：外观书卡牌绑定优先取 desc2 “解锁风物志卡牌”，并过滤只有通用动作的旧武器。
 # 19：新增普通坐骑（new_ride / show_ride），坐骑展开 body + bridge 部件。
 # 20：屏蔽武道风物志 / 万影镜天服装（多为旧风物志、身份装复用）。
-CATALOG_CACHE_SCHEMA = 22
+# 23：同名同模型的 equipment 与 card 重复时，风物志卡牌条目优先保留。
+# 24：目录记录卡牌专属特效（MainSkillID / FemaleSkillID / effect_id 指向的 EffectItem）。
+# 25：目录记录镇派神兵标记（is_zhenpai），供列表名称前显示 ⚔ 标识。
+CATALOG_CACHE_SCHEMA = 25
 
 
 def cache_root() -> Path:

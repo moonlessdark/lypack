@@ -147,12 +147,13 @@ class _Discovery:
 _DISCOVERY_CACHE: dict[str, tuple[tuple, _Discovery]] = {}
 
 
-def _read_base_asset(res_dir: Path, rel: str) -> bytes | None:
+def read_base_asset(res_dir: Path, rel: str) -> bytes | None:
     """从原始资源包读取风格定义，绕过 ``lypack_override`` 覆盖层。
 
     外观武技记录会改写 ``skill_action_list.ini`` / ``skill_replace_action.ini``；
     如果再次解析时读到覆盖层版本，2006 龙焰和 2019 墨渊的 ``fwz_`` / ``fwz2_``
-    前缀会被混在一起。风格发现必须始终基于客户端原始数据。
+    前缀会被混在一起。风格发现与卡牌专属特效解析都必须始终基于客户端原始数据；
+    覆盖层若来自旧客户端，还会遮蔽新版本新增的 ``fwz_weapon_*`` 特效块。
     """
     rel_key = norm_rel(rel)
     if rel_key.startswith("res\\share\\"):
@@ -612,16 +613,16 @@ def _effect_pairs(logicals: list[str], blocks: set[str]
 
 
 def _discover(res_dir: Path) -> _Discovery:
-    tool_data = _read_base_asset(res_dir, TOOL_ITEM_PATH)
-    condition_data = _read_base_asset(res_dir, CONDITION_PATH)
-    card_data = _read_base_asset(res_dir, CARD_PATH)
-    wuji_data = _read_base_asset(res_dir, WUJI_PATH)
-    effect_data = _read_base_asset(res_dir, ACTION_EFFECT_PATH)
-    string_data = _read_base_asset(res_dir, STRINGNAME_PATH)
-    desc_data = _read_base_asset(res_dir, DESC2_PATH)
-    formula_data = _read_base_asset(res_dir, CONDITION_FORMULA_PATH)
-    replace_data = _read_base_asset(res_dir, SKILL_REPLACE_ACTION_PATH)
-    zhaoshi_data = _read_base_asset(res_dir, ZHAOSHI_PLAYER_PATH)
+    tool_data = read_base_asset(res_dir, TOOL_ITEM_PATH)
+    condition_data = read_base_asset(res_dir, CONDITION_PATH)
+    card_data = read_base_asset(res_dir, CARD_PATH)
+    wuji_data = read_base_asset(res_dir, WUJI_PATH)
+    effect_data = read_base_asset(res_dir, ACTION_EFFECT_PATH)
+    string_data = read_base_asset(res_dir, STRINGNAME_PATH)
+    desc_data = read_base_asset(res_dir, DESC2_PATH)
+    formula_data = read_base_asset(res_dir, CONDITION_FORMULA_PATH)
+    replace_data = read_base_asset(res_dir, SKILL_REPLACE_ACTION_PATH)
+    zhaoshi_data = read_base_asset(res_dir, ZHAOSHI_PLAYER_PATH)
 
     books = _book_style_rows(decode_text(tool_data)) if tool_data else {}
     conditions = _card_rec_conditions(decode_text(condition_data)) if condition_data else {}

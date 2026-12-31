@@ -453,7 +453,7 @@ class App(_BaseTk):
         footer.pack(side="bottom", fill="x", pady=(px(10), 0))
         RoundButton(footer, self.theme, "关闭", variant="primary",
                     command=close).pack(side="right")
-        RoundButton(footer, self.theme, "下载最新版", variant="soft",
+        RoundButton(footer, self.theme, "获取新版本", variant="soft",
                     command=self._show_update).pack(side="left")
 
         body = tk.Frame(pad, bg=c["surface"])

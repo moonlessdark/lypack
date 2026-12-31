@@ -195,17 +195,39 @@ def revert_style_patch(text: str, patch: dict) -> tuple[str, bool]:
     return revert_style_lines(text, originals)
 
 
+def _block_effect_models(block: str) -> list[str]:
+    """从单个 ``EffectItem`` 块里按出现顺序提取去重后的模型名。"""
+    models: list[str] = []
+    for match in _SUBEFFECT_MODEL_RE.finditer(block):
+        name = match.group(1).strip()
+        if name and name not in models:
+            models.append(name)
+    return models
+
+
 def parse_card_effect_models(text: str) -> dict[str, list[str]]:
     """返回 ``卡牌段号 -> 特效模型名列表``，用于目录显示。"""
     result: dict[str, list[str]] = {}
     for card_id, block in card_effect_blocks(text).items():
-        models = []
-        for match in _SUBEFFECT_MODEL_RE.finditer(block):
-            name = match.group(1).strip()
-            if name and name not in models:
-                models.append(name)
+        models = _block_effect_models(block)
         if models:
             result[card_id] = models
+    return result
+
+
+def parse_effect_item_models(text: str) -> dict[str, list[str]]:
+    """返回 ``EffectItem Name -> 特效模型名列表``。
+
+    风物志卡牌的专属特效不一定写成 ``card<段号>``，而是由 ``card.ini`` 的
+    ``MainSkillID`` / ``FemaleSkillID`` / ``effect_id`` 直接指向同名
+    ``EffectItem``（例如星沉渊的 ``fwz_weapon_1697``）。目录显示需要按块名
+    反查这些特效，不能只解析 ``card<数字>``。
+    """
+    result: dict[str, list[str]] = {}
+    for name, block in effect_blocks(text).items():
+        models = _block_effect_models(block)
+        if models:
+            result[name] = models
     return result
 
 

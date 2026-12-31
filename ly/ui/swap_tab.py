@@ -72,6 +72,8 @@ def _part_label(kind: str) -> str:
 # 带有“外观武技书”的风物志武器 / 饰品在列表名称前加这个标记，
 # 与特效标记“✦”区分开，方便一眼筛出可整套替换的条目。
 _APPEARANCE_MARK = "❖ "
+# 13 件镇派神兵的专用标记，与特效 / 外观武技标记并列显示在名称左侧。
+_ZHENPAI_MARK = "⚔ "
 
 
 # 特效移植方式：显示文案与 core 常量分开，配置里只存稳定值。
@@ -263,6 +265,7 @@ class EquipPicker(tk.Frame):
             if not it.has_model:
                 tag += "  [面部特效]" if it.face_effect_id else "  [模型缺失]"
             replaced = self.badges.get(it.key)
+            zhenpai = _ZHENPAI_MARK if it.is_zhenpai else ""
             effect = "✦ " if it.effect_label else ""
             appearance = (
                 _APPEARANCE_MARK
@@ -270,7 +273,8 @@ class EquipPicker(tk.Frame):
                 and it.category in (CATEGORY_WEAPON, CATEGORY_ACCESSORY)
                 else "")
             labels.append(
-                f"{'✓ ' if replaced else ''}{effect}{appearance}{prefix}{it.label}{tag}")
+                f"{'✓ ' if replaced else ''}{zhenpai}{effect}{appearance}"
+                f"{prefix}{it.label}{tag}")
             if replaced:
                 replaced_rows.append(len(labels) - 1)
         if labels:
@@ -330,6 +334,9 @@ class EquipPicker(tk.Frame):
             return ("该资源关联的外观武技书风格；只在“整套外观武技”特效模式下生效。\n"
                     "列表名称前的 ❖ 表示该风物志武器 / 饰品带外观武技书。\n"
                     "替换范围是整套技能特效，仅本机客户端可见。")
+        if key == "名称":
+            return ("列表名称前的标记：⚔ = 镇派神兵，✦ = 带额外特效，"
+                    "❖ = 带外观武技，✓ = 已替换。")
         return self._detail_full.get(key, "")
 
     def _set_detail(self, it: ArtItem) -> None:

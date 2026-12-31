@@ -20,7 +20,7 @@
 - ``2.0.0``：项目重构后的初始版本；
 - ``2.0.1`` ~ ``2.0.9``：覆盖式更新（override）之前的版本；
 - ``2.1.0``：override 分支的初始版本（优先加载覆盖层）；
-- ``2.1.1`` ~ ``2.1.2``：外观武技、特殊身份装与稳定性更新。
+- ``2.1.1`` ~ ``2.1.3``：外观武技、特殊身份装与稳定性更新。
 """
 
 from __future__ import annotations
@@ -76,6 +76,56 @@ PENDING: tuple[PendingChange, ...] = ()
 
 # 最新版本放最前面。
 RELEASES: tuple[Release, ...] = (
+    Release(
+        version="2.1.3",
+        date="2026-12-31",
+        notes=(
+            ("新增", (
+                "新增“获取新版本”功能：打开后自动检查是否有新版本，"
+                "只有确认发现新版本时才显示“下载最新版本”按钮。",
+                "新增13件镇派神兵和6个坐骑。",
+            )),
+            ("修复", (
+                "修复同名同模型的普通装备与风物志卡牌重复时，风物志条目"
+                "被普通装备覆盖、导致镇派神兵等风物志武器从筛选列表消失的问题。",
+                "修复名称括号里带额外文字的限时外观（如“镇派神兵7天”）"
+                "未被识别、到期失效后仍显示在列表里的问题。",
+                "修复部分风物志武器、服装的专属特效在物品列表“特效”"
+                "一栏显示为空的问题。",
+            )),
+        ),
+        sections=(
+            ("新增", (
+                "新增 ly/updater.py：读取 Release 中的 version.txt，"
+                "按数字段比较版本号；直连与加速线路依次回退，"
+                "全部失败返回 None，不误报为最新版本。",
+                "ly/links.py 新增 VERSION_ASSET_NAME 与 latest_version_url()；"
+                "ly/ui/update_dialog.py 改为后台检查，确认有新版本后才显示"
+                "下载按钮、加速线路与更新步骤；更新说明窗口底部按钮改为“获取新版本”。",
+            )),
+            ("修复", (
+                "ly/core/catalog.py 调整 load_catalog() 去重逻辑："
+                "equipment 条目仍是“其他”分类而 card 条目已归入风物志分类时"
+                "保留 card，避免镇派神兵等风物志武器被装备条目吞掉。",
+                "ly/core/catalog.py 的 _DAY_LIMIT_RE 改为匹配括号内出现"
+                "“数字+天”的限时后缀（如“冷月刀（镇派神兵7天）”），"
+                "不再漏掉带前缀的限时名称。",
+                "ly/core/cache.py 的 CATALOG_CACHE_SCHEMA 从 22 升到 23，"
+                "旧目录缓存自动失效并重建。",
+                "ly/core/effectplan.py 新增 parse_effect_item_models()，"
+                "按 EffectItem 名提取 SubEffect Model；catalog.py 的 "
+                "_build_card_items() 读取 card.ini 的 MainSkillID / "
+                "FemaleSkillID / effect_id 指向的专属特效（如星沉渊的 "
+                "fwz_weapon_1697），写入 ArtItem.exclusive_effects 并纳入"
+                "“特效”显示与搜索；顺带修复 fwz_wepaon 历史拼写。",
+                "ly/core/appearance.py 的 _read_base_asset() 改为公开的 "
+                "read_base_asset()；catalog.py 读取 actioneffect.xml 时"
+                "改走原始资源包，避免旧覆盖层遮蔽客户端更新新增的专属特效块。",
+                "ly/core/cache.py 的 CATALOG_CACHE_SCHEMA 升到 24，"
+                "旧目录缓存自动失效并重建。",
+            )),
+        ),
+    ),
     Release(
         version="2.1.2",
         date="2026-12-04",

@@ -31,7 +31,8 @@ from .cache import (
     read_object,
     write_object,
 )
-from .effectplan import ACTION_EFFECT_PATH, parse_card_effect_models
+from .effectplan import (ACTION_EFFECT_PATH, parse_card_effect_models,
+                         parse_effect_item_models)
 from .pck import PckEntry, PckPackage
 from .respaths import (
     decode_text,
@@ -505,6 +506,11 @@ class ArtItem:
     # card<段号> 动作特效（例如冰晶莲华的 light_move_1395 莲花）。
     model_effect: str = ""
     action_effects: list[str] = field(default_factory=list)
+    # 卡牌 MainSkillID / FemaleSkillID / effect_id 指向的专属特效块模型名
+    # （如星沉渊的 fwz_weapon_1697），只用于目录显示与搜索，不参与 card<ID> 复制。
+    exclusive_effects: list[str] = field(default_factory=list)
+    # 是否为 13 件镇派神兵之一；列表名称前据此显示 ⚔ 标识。
+    is_zhenpai: bool = False
     # 外观武技书风格 ID（如 2005 = 金顶绵掌·莲华）；没有映射时为空。
     appearance_style: str = ""
     appearance_style_label: str = ""
@@ -545,18 +551,19 @@ class ArtItem:
              self.category, self.subcategory,
              self.identity_group, self.identity_subgroup,
              self.detail_type, self.effect_label,
-             self.appearance_label)).lower()
+             self.appearance_label,
+             "镇派神兵" if self.is_zhenpai else "")).lower()
 
     def matches(self, text: str) -> bool:
         return text in self._search
 
     @property
     def effect_label(self) -> str:
-        """模型自带特效 + 动作特效，去重后用顿号连接。"""
+        """模型自带特效 + 动作特效 + 卡牌专属特效，去重后用顿号连接。"""
         names: list[str] = []
         if self.model_effect:
             names.append(self.model_effect)
-        for name in self.action_effects:
+        for name in (*self.action_effects, *self.exclusive_effects):
             if name and name not in names:
                 names.append(name)
         return "、".join(names)
@@ -709,7 +716,9 @@ _CN_RE = re.compile(r"[\u4e00-\u9fff]")
 
 # 限时外观在客户端名称里带“（N天）”后缀（如“墨子剑鞘（1天）”）。
 # 这类资源到期后失效，换到角色上会在到期后变回默认外观，必须从目录移除。
-_DAY_LIMIT_RE = re.compile(r"[（(]\s*\d+\s*天\s*[）)]")
+# 2026-12-31：原始 Name 还有“（镇派神兵7天）”这类括号内含前缀的写法，
+# 只要括号内出现“数字+天”就按限时处理。
+_DAY_LIMIT_RE = re.compile(r"[（(][^（）()]*\d+\s*天\s*[）)]")
 
 
 def is_day_limited(name: str) -> bool:
@@ -1511,15 +1520,52 @@ def _build_ride_items(
     return items, unresolved
 
 
+def _card_exclusive_effects(
+    values: dict[str, str],
+    effect_models: dict[str, list[str]],
+) -> list[str]:
+    """读取卡牌字段指向的专属 ``EffectItem`` 模型名。
+
+    ``MainSkillID`` / ``FemaleSkillID`` / ``effect_id`` 可能用逗号或分号列出
+    多个特效名，也可能存在历史拼写 ``wepaon``；只有 actioneffect.xml 中确实
+    存在对应块时才收录，避免把普通技能名误当成特效显示。
+    """
+    models: list[str] = []
+    for field in ("MainSkillID", "FemaleSkillID", "effect_id"):
+        raw = _find_key(values, (field,))
+        if not raw:
+            continue
+        for token in re.split(r"[,;]", raw):
+            name = token.strip().strip('"').lower().replace("wepaon", "weapon")
+            if not name:
+                continue
+            for model in effect_models.get(name, []):
+                if model not in models:
+                    models.append(model)
+    return models
+
+
 def _build_card_items(res_dir: Path, card: dict[str, dict[str, str]],
                       art: dict[str, dict[str, str]],
                       strings: dict[str, str],
-                      action_effects: dict[str, list[str]] | None = None
+                      action_effects: dict[str, list[str]] | None = None,
+                      effect_item_models: dict[str, list[str]] | None = None
                       ) -> tuple[list[ArtItem], int]:
     items: list[ArtItem] = []
     unresolved = 0
     art_lower = {k.lower(): v for k, v in art.items()}
     action_effects = action_effects or {}
+    effect_models_lower = {str(k).strip().lower(): v
+                           for k, v in (effect_item_models or {}).items()}
+    # 部分镇派神兵原始 Name 不带“（镇派神兵）”后缀（如刑天血斧），但与其
+    # 限时变体（…7天）共用同一个 ConfigID；先收集所有镇派神兵 ConfigID 再按
+    # 名称或 ConfigID 标记，避免只认名字漏掉刑天血斧。
+    zhenpai_art_ids = {
+        (values.get("ConfigID", "") or "").strip().lower()
+        for values in card.values()
+        if "镇派神兵" in (values.get("Name", "") or "")
+        and (values.get("ConfigID", "") or "").strip()
+    }
     for section, values in card.items():
         if not section or not values:
             continue
@@ -1638,8 +1684,14 @@ def _build_card_items(res_dir: Path, card: dict[str, dict[str, str]],
                                f"card_item_{int(section) + 10000}"])
         candidates.extend([values.get("ConfigID", ""), values.get("QName", ""),
                            stem_of(male_model), stem_of(female_model), stem_of(male_icon)])
-        name = _display_name(values.get("Name", "").strip(), strings,
-                             candidates, model_stem)
+        raw_name = (values.get("Name", "") or "").strip()
+        is_zhenpai = (
+            "镇派神兵" in raw_name
+            or (values.get("ConfigID", "") or "").strip().lower()
+            in zhenpai_art_ids
+        )
+        name = _display_name(raw_name, strings, candidates, model_stem)
+        # 名称里的“（镇派神兵）”只用于识别，列表标记由界面按 is_zhenpai 渲染。
         appearance_style = appearance.style_for_item_key(
             f"card:{section.lower()}", res_dir)
         appearance_style_label = (
@@ -1656,6 +1708,9 @@ def _build_card_items(res_dir: Path, card: dict[str, dict[str, str]],
             detail_type=detail_type,
             model_effect=model_effect,
             action_effects=list(action_effects.get(section, [])),
+            exclusive_effects=_card_exclusive_effects(
+                values, effect_models_lower),
+            is_zhenpai=is_zhenpai,
             missing_models=missing_models,
             appearance_style=appearance_style,
             appearance_style_label=appearance_style_label,
@@ -1839,21 +1894,34 @@ def load_catalog(
     hidden_identity = 0
     if attire_sections:
         items, hidden_identity = filter_identity_items(items, identity_rules)
+    action_effect_text = decode_text(
+        appearance.read_base_asset(res_dir, ACTION_EFFECT_PATH) or b"")
     card_items, unresolved_card = _build_card_items(
         res_dir, card, art, strings,
-        action_effects=parse_card_effect_models(
-            decode_text(read_asset(res_dir, ACTION_EFFECT_PATH) or b"")))
+        action_effects=parse_card_effect_models(action_effect_text),
+        effect_item_models=parse_effect_item_models(action_effect_text))
     card_items, hidden_wudao = _drop_wudao_items(card_items)
     ride_items, unresolved_ride = _build_ride_items(
         res_dir, new_ride, show_ride, art, strings)
     # 演示数据 / 旧配置里 card.ini 可能与 equipment.ini 指向同一个 QName 和模型；
     # 名称与主模型都相同时只保留装备条目，避免列表里出现两遍。
+    # 2026-12-31：equipment 只是“其他”而 card 已归入风物志分类时改为保留 card，
+    # 否则像镇派神兵这样同时出现在两张表里的武器会从筛选列表消失。
+    equipment_by_appearance = {
+        (it.name.lower(), norm_rel(it.model)): index
+        for index, it in enumerate(items)
+    }
+    for item in card_items:
+        key = (item.name.lower(), norm_rel(item.model))
+        index = equipment_by_appearance.get(key)
+        if index is None:
+            items.append(item)
+            continue
+        kept = items[index]
+        if (kept.category == CATEGORY_OTHER
+                and item.category != CATEGORY_OTHER):
+            items[index] = item
     existing = {(it.name.lower(), norm_rel(it.model)) for it in items}
-    new_card_items = [it for it in card_items
-                      if (it.name.lower(), norm_rel(it.model)) not in existing]
-    items.extend(new_card_items)
-    existing.update((it.name.lower(), norm_rel(it.model))
-                    for it in new_card_items)
     for item in ride_items:
         key = (item.name.lower(), norm_rel(item.model))
         if key in existing:
