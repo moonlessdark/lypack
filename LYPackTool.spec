@@ -42,9 +42,8 @@ EXCLUDES = [
     "pkg_resources",
     "pip",
     "wheel",
-    # pathlib 在 as_uri()/from_uri() 里才用 urllib.request，本工具不调用；
-    # 排除后可连带去掉 ssl / libcrypto / libssl（约 6 MB）。
-    "urllib.request",
+    # 注意：不能排除 urllib.request —— ly/updater.py 的版本检查依赖它
+    # （它会连带引入 http.client / ssl，体积增加约 6 MB 属于必要开销）。
     # hashlib 会自动回退到内置的 _md5 / _sha2，不需要 OpenSSL 版实现。
     "_hashlib",
     # Pillow 的可选加速与其他 GUI 后端：本项目没有用到

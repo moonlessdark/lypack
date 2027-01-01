@@ -7,18 +7,18 @@
 
 暂无暂存改动。
 
+## [2.1.3.1] - 2027-01-01
+
+### 修复
+
+- LYPackTool.spec 的 EXCLUDES 移除 urllib.request：ly/updater.py 的版本检查依赖它，之前被误排除导致打包后的 exe 启动即抛 ModuleNotFoundError。
+
 ## [2.1.3] - 2026-12-31
 
 ### 新增
 
 - 新增 ly/updater.py：读取 Release 中的 version.txt，按数字段比较版本号；直连与加速线路依次回退，全部失败返回 None，不误报为最新版本。
 - ly/links.py 新增 VERSION_ASSET_NAME 与 latest_version_url()；ly/ui/update_dialog.py 改为后台检查，确认有新版本后才显示下载按钮、加速线路与更新步骤；更新说明窗口底部按钮改为“获取新版本”。
-
-### 优化
-
-- ly/core/catalog.py 的 ArtItem 新增 is_zhenpai；_build_card_items() 按原始 Name 是否含“镇派神兵”或共用同 ConfigID 的限时变体识别 13 件镇派神兵（含名字无后缀的刑天血斧），并纳入搜索。
-- ly/ui/swap_tab.py 列表名称前新增 ⚔ 标识（_ZHENPAI_MARK），与 ✦ 特效、❖ 外观武技、✓ 已替换标记并列显示；名称悬浮提示补充标记说明。
-- ly/core/cache.py 的 CATALOG_CACHE_SCHEMA 升到 25，旧目录缓存自动失效并重建。
 
 ### 修复
 

@@ -20,7 +20,8 @@
 - ``2.0.0``：项目重构后的初始版本；
 - ``2.0.1`` ~ ``2.0.9``：覆盖式更新（override）之前的版本；
 - ``2.1.0``：override 分支的初始版本（优先加载覆盖层）；
-- ``2.1.1`` ~ ``2.1.3``：外观武技、特殊身份装与稳定性更新。
+- ``2.1.1`` ~ ``2.1.3``：外观武技、特殊身份装与稳定性更新；
+- ``2.1.3.1``：修复打包后程序启动报错的问题。
 """
 
 from __future__ import annotations
@@ -76,6 +77,22 @@ PENDING: tuple[PendingChange, ...] = ()
 
 # 最新版本放最前面。
 RELEASES: tuple[Release, ...] = (
+    Release(
+        version="2.1.3.1",
+        date="2027-01-01",
+        notes=(
+            ("修复", (
+                "修复打包后的程序启动时报错、无法打开的问题。",
+            )),
+        ),
+        sections=(
+            ("修复", (
+                "LYPackTool.spec 的 EXCLUDES 移除 urllib.request："
+                "ly/updater.py 的版本检查依赖它，之前被误排除导致打包后的 exe "
+                "启动即抛 ModuleNotFoundError。",
+            )),
+        ),
+    ),
     Release(
         version="2.1.3",
         date="2026-12-31",
